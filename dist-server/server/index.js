@@ -1,0 +1,524 @@
+#!/usr/bin/env node
+// Load environment variables before other imports execute.
+import './load-env.js';
+import { cloudcliStatePath } from './cloudcli-state.js';
+import fs, { promises as fsPromises } from 'fs';
+import path from 'path';
+import http from 'http';
+import express from 'express';
+import cors from 'cors';
+import compression from 'compression';
+import { findApplicationRoot, getModuleDirectory, IS_PLATFORM, terminalTextStyles } from './shared/utils.js';
+import { closeSessionsWatcher, initializeSessionsWatcher, providerRuntimeService, sessionsAutoArchiveService, sessionsStorageCleanupService, setSessionWorktreeHomeResolver, closeClaudeResidentSessions, closeCodexResidentSessions, createBackgroundTasksStatusMessage, setCodexHostTaskSource, closeAntigravityAcpSessions, shutdownZCodeRuntime, } from './modules/providers/index.js';
+import { chatRunRegistry, createWebSocketServer } from './modules/websocket/index.js';
+import { getConnectableHost } from '../shared/networkHosts.js';
+import { configureHttpTimeouts } from './http-timeouts.js';
+import { createErrorResponse } from './error-response.js';
+import { createGitModule } from './modules/git/index.js';
+import { authenticateToken, authenticateTokenOrApiKeyWhen, authenticateWebSocket, authRoutes, validateApiKey, } from './modules/auth/index.js';
+import { commandsRoutes } from './modules/commands/index.js';
+import { settingsRoutes } from './modules/settings/index.js';
+import { createAppBrandingService, createSystemModule } from './modules/system/index.js';
+import { createExecutionModule } from './modules/execution/index.js';
+import { createAgentModule } from './modules/agent/index.js';
+import projectModuleRoutes from './modules/projects/projects.routes.js';
+import notificationRoutes from './modules/notifications/notifications.routes.js';
+import { userRoutes } from './modules/user/index.js';
+import { getPluginPort, pluginsRoutes, startEnabledPluginServers, stopAllPlugins, } from './modules/plugins/index.js';
+import providerRoutes from './modules/providers/provider.routes.js';
+import { voiceRoutes } from './modules/voice/index.js';
+import { closeScheduledMessageDispatcher, initializeScheduledMessageDispatcher, scheduledMessagesRoutes, } from './modules/scheduled-messages/index.js';
+import { closeScheduledJobDispatcher, initializeScheduledJobDispatcher, scheduledJobsMcpRoutes, scheduledJobsRoutes, scheduledJobsSettingsService, } from './modules/scheduled-jobs/index.js';
+import { assetsRoutes } from './modules/assets/index.js';
+import { mediaRoutes } from './modules/media/index.js';
+import { fileTreeRoutes } from './modules/file-tree/index.js';
+import { diagnosticsRoutes } from './modules/diagnostics/index.js';
+import { createLocalProxyRouter, localProxyAbsolutePathFallback } from './modules/local-proxy/index.js';
+import { worktreesRoutes, resolveWorktreeHome } from './modules/worktrees/index.js';
+import { browserUseMcpRoutes, browserUseRoutes, browserUseService, } from './modules/browser-use/index.js';
+import { initializeDatabase, sessionsDb } from './modules/database/index.js';
+import { configureWebPush } from './modules/notifications/index.js';
+import { createTaskBridgeCredential, listRunningHostTasks, registerTaskBridgeCall, requestHostTaskStop, setTaskActivityListener, revokeTaskBridgeCredential, startTaskContinuationRuntime, taskBridgeRouter, taskContinuationsRouter, } from './modules/task-continuations/index.js';
+// The session synchronizers ask the worktree placement policy where a session
+// really belongs when an engine rebound it into a git worktree; the git lookup
+// itself lives in the Worktrees module and is injected here because a static
+// import from the placement module would close a module-initialization cycle.
+setSessionWorktreeHomeResolver(resolveWorktreeHome);
+const __dirname = getModuleDirectory(import.meta.url);
+// The server source runs from /server, while the compiled output runs from /dist-server/server.
+// Resolving the app root once keeps every repo-level lookup below aligned across both layouts.
+const APP_ROOT = findApplicationRoot(__dirname);
+const installMode = fs.existsSync(path.join(APP_ROOT, '.git')) ? 'git' : 'npm';
+// Version of the code that is actually running, captured once at process
+// startup. This intentionally does NOT re-read package.json per request: after
+// an update replaces the files on disk, package.json reflects the NEW version
+// while this long-lived process still runs the OLD code. The frontend bundle is
+// rebuilt on update, so a mismatch between this value and the frontend's
+// build-time version means the server was updated but not restarted.
+const RUNNING_VERSION = (() => {
+    try {
+        return JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8')).version || null;
+    }
+    catch {
+        return null;
+    }
+})();
+const systemRoutes = createSystemModule({
+    appRoot: APP_ROOT,
+    installMode,
+    isPlatform: IS_PLATFORM,
+});
+const appBranding = createAppBrandingService({
+    appRoot: APP_ROOT,
+    environment: process.env,
+    readFile: (filePath) => fs.readFileSync(filePath, 'utf8'),
+    fileExists: (filePath) => fs.existsSync(filePath),
+    logError: (message, detail) => console.error(message, detail ?? ''),
+    logWarn: (message, detail) => console.warn(message, detail ?? ''),
+});
+console.log('SERVER_PORT from env:', process.env.SERVER_PORT);
+const app = express();
+const server = http.createServer(app);
+configureHttpTimeouts(server);
+const queryClaude = providerRuntimeService.getRunner('claude');
+const queryCursor = providerRuntimeService.getRunner('cursor');
+const queryCodex = providerRuntimeService.getRunner('codex');
+const queryOpenCode = providerRuntimeService.getRunner('opencode');
+const queryZCode = providerRuntimeService.getRunner('zcode');
+const queryAntigravity = providerRuntimeService.getRunner('antigravity');
+const gitRoutes = createGitModule({
+    queryClaude,
+    queryCursor,
+});
+const agentRoutes = createAgentModule({
+    queryClaude,
+    queryCursor,
+    queryCodex,
+    queryOpenCode,
+    queryZCode,
+    queryAntigravity,
+});
+// Single WebSocket server that handles chat, shell, and plugin proxy paths.
+// A completed run stays subscribable while its session's background work
+// (agents, workflows, backgrounded commands) is still reporting through it.
+chatRunRegistry.setRetentionGuard((sessionId) => providerRuntimeService.hasBackgroundWork(sessionId));
+// A resident provider can report after its round ended. The gateway owns the
+// session's sequence numbers, audience and replay buffer, so the runtime
+// hands the event over instead of numbering it itself.
+providerRuntimeService.setSessionEventPublisher((appSessionId, message) => {
+    chatRunRegistry.publishSessionEvent(appSessionId, message);
+});
+// A resident process outlives the round that started it, so the host takes
+// the authority for a task call from the engine call it observed, and the
+// process carries a narrow bridge credential instead of the round's own.
+providerRuntimeService.setBridgeCredentialIssuer((input) => {
+    const credential = createTaskBridgeCredential(input);
+    return { token: credential.token };
+});
+providerRuntimeService.setEngineToolCallRegistrar((call) => {
+    registerTaskBridgeCall(call);
+});
+providerRuntimeService.setBridgeCredentialRevoker((token) => {
+    revokeTaskBridgeCredential(token);
+});
+// A command a Codex chat hands to `cloudcli_task_run` runs in a host worker,
+// so the engine never reports it. Its card on the composer strip comes from
+// the task records, its stop goes back to the host, and every start or end
+// re-sends the chat's whole strip (agents included) on the session channel.
+setCodexHostTaskSource({ list: listRunningHostTasks, stop: requestHostTaskStop });
+setTaskActivityListener((sessionId) => {
+    chatRunRegistry.publishSessionEvent(sessionId, createBackgroundTasksStatusMessage({ provider: 'codex', sessionId }, providerRuntimeService.getBackgroundTasksForSession(sessionId), providerRuntimeService.canInterruptBackgroundWork(sessionId), providerRuntimeService.backgroundWorkQueuesInput('codex', sessionId)));
+});
+createWebSocketServer(server, {
+    verifyClient: {
+        isPlatform: IS_PLATFORM,
+        authenticateWebSocket,
+    },
+    chat: {
+        runtime: providerRuntimeService,
+    },
+    shell: {
+        resolveProviderSessionId: (sessionId, provider) => {
+            const dbSession = sessionsDb.getSessionById(sessionId);
+            if (dbSession) {
+                return dbSession.provider_session_id ?? null;
+            }
+            return null;
+        },
+    },
+    getPluginPort,
+});
+app.use(cors({ exposedHeaders: ['X-Refreshed-Token', 'X-Auth-Error'] }));
+// API responses are per-user and may carry X-Refreshed-Token. Never let the
+// browser cache or revalidate them: a 304 hands fetch the cached 200's headers,
+// replaying a long-expired refreshed token over a fresh login.
+app.set('etag', false);
+app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+});
+function createBodyParsers(limit) {
+    return [
+        express.json({
+            limit,
+            type: (req) => {
+                // Skip multipart/form-data requests (for file uploads like images)
+                const contentType = req.headers['content-type'] || '';
+                if (contentType.includes('multipart/form-data')) {
+                    return false;
+                }
+                return contentType.includes('json');
+            }
+        }),
+        express.urlencoded({ limit, extended: true }),
+    ];
+}
+// Ported from upstream v1.37.11 (#1805): bodies are parsed only after a
+// route's auth check, so an unauthenticated client cannot make the server
+// buffer and parse a 50 MB payload. Routes that check credentials themselves
+// (bridge entries, the agent API's key auth, login) get a small cap instead.
+const parseAuthenticatedBody = createBodyParsers('50mb');
+const parsePublicBody = createBodyParsers('1mb');
+// Compress text responses (gzip/brotli by Accept-Encoding). Critical for
+// Cloudflare tunnel origins: uncompressed 4MB asset pushes saturate the
+// home upstream link (~160KB/s measured) and stall cold PWA starts.
+app.use(compression());
+// Ahead of every route, /api included: a page served through the local proxy
+// asks for its root-absolute paths — assets, and its own `/api/...` calls — on
+// this origin, and they belong to the local service. Only requests whose
+// Referer is a proxied page are touched; the app's own pages never are one.
+app.use(localProxyAbsolutePathFallback);
+// Public health check endpoint (no authentication required)
+app.get('/health', (req, res) => {
+    res.json({
+        status: 'ok',
+        timestamp: new Date().toISOString(),
+        installMode,
+        version: RUNNING_VERSION,
+        ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
+            ? {
+                antigravityStrictResume: 1,
+                antigravityStrictUnrestrictedResume: 1,
+                antigravityStructuredQuota: 2,
+            }
+            : {}),
+    });
+});
+// The bridge entry a resident Codex process calls authenticates itself with
+// a narrow credential and with the engine's own call identity, so it is
+// mounted before the API-wide key check. Every other path keeps the usual
+// authentication.
+app.use('/api/tasks', parsePublicBody, taskBridgeRouter);
+// 本机执行使用显式配置的专用令牌，单独校验鉴权。
+app.use('/mcp/execution', parsePublicBody, createExecutionModule().router);
+// 图片票据只授权单个资源；签发入口仍受 API key 和登录检查保护。
+app.use('/api/media', parsePublicBody, mediaRoutes.signed);
+// Optional API key validation (if configured)
+app.use('/api', validateApiKey);
+app.use('/api/media', validateApiKey, parsePublicBody, mediaRoutes.signing);
+// Authentication routes (public)
+app.use('/api/auth', parsePublicBody, authRoutes);
+// File Tree API Routes (protected)
+app.use('/api/file-tree', authenticateToken, parseAuthenticatedBody, fileTreeRoutes);
+// Diagnostics API Routes (protected)
+app.use('/api/diagnostics', authenticateToken, parseAuthenticatedBody, diagnosticsRoutes);
+// Projects API Routes (protected)
+app.use('/api/projects', authenticateToken, parseAuthenticatedBody, projectModuleRoutes);
+// Chat attachment upload/serving (global ~/.cloudcli/assets store, protected)
+app.use('/api/assets', authenticateToken, parseAuthenticatedBody, assetsRoutes);
+// Git API Routes (protected)
+app.use('/api/git', authenticateToken, parseAuthenticatedBody, gitRoutes);
+// Git worktree management (protected)
+app.use('/api/worktrees', authenticateToken, parseAuthenticatedBody, worktreesRoutes);
+// Commands API Routes (protected)
+app.use('/api/commands', authenticateToken, parseAuthenticatedBody, commandsRoutes);
+// Settings API Routes (protected)
+app.use('/api/settings', authenticateToken, parseAuthenticatedBody, settingsRoutes);
+app.use('/api/system', authenticateToken, parseAuthenticatedBody, systemRoutes);
+app.use('/api/notifications', authenticateToken, parseAuthenticatedBody, notificationRoutes);
+// User API Routes (protected)
+app.use('/api/user', authenticateToken, parseAuthenticatedBody, userRoutes);
+// Plugins API Routes (protected)
+app.use('/api/plugins', authenticateToken, parseAuthenticatedBody, pluginsRoutes);
+// Browser MCP bridge API (local token protected)
+app.use('/api/browser-use-mcp', parsePublicBody, browserUseMcpRoutes);
+// Browser API Routes (protected)
+app.use('/api/browser-use', authenticateToken, parseAuthenticatedBody, browserUseRoutes);
+// Unified provider routes. Only the model-catalog read (GET /:provider/models)
+// accepts an API key; every write and the MCP configuration stay JWT-only.
+const isProviderModelCatalogRead = (req) => (req.method === 'GET' && /^\/[^/]+\/models\/?$/.test(req.path));
+app.use('/api/providers', authenticateTokenOrApiKeyWhen(isProviderModelCatalogRead), parseAuthenticatedBody, providerRoutes);
+app.use('/api/scheduled-messages', authenticateToken, parseAuthenticatedBody, scheduledMessagesRoutes);
+app.use('/api/tasks', parsePublicBody, taskContinuationsRouter);
+app.use('/api/scheduled-jobs', authenticateToken, parseAuthenticatedBody, scheduledJobsRoutes);
+// Scheduled Tasks MCP bridge API (local token protected)
+app.use('/api/scheduled-jobs-mcp', parsePublicBody, scheduledJobsMcpRoutes);
+// Agent API Routes (uses API key authentication)
+app.use('/api/agent', parsePublicBody, agentRoutes);
+app.use('/api/voice', authenticateToken, parseAuthenticatedBody, voiceRoutes);
+// Loopback service proxy: ticket minting is JWT protected, the forwarded
+// requests authenticate with the proxy's own session cookie instead.
+app.use('/api/local-proxy', createLocalProxyRouter(authenticateToken));
+// Serve the branded index shell for the SPA root before static files so the
+// injected apple title is present when iOS adds the app to the home screen.
+function sendSpaIndexHtml(request, response) {
+    const brandedHtml = appBranding.renderIndexHtml();
+    if (brandedHtml !== null) {
+        // Set no-cache headers for HTML to prevent service worker issues
+        response.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+        response.setHeader('Pragma', 'no-cache');
+        response.setHeader('Expires', '0');
+        response.type('html').send(brandedHtml);
+        return;
+    }
+    // In development, redirect to Vite dev server only if dist doesn't exist
+    const redirectHost = getConnectableHost(request.hostname);
+    response.redirect(`${request.protocol}://${redirectHost}:${VITE_PORT}`);
+}
+// Per-node PWA identity: served before the static manifest so each machine
+// installs under its own name (CLOUDCLI_NODE_NAME or the hostname).
+app.get('/manifest.json', (_request, response) => {
+    response.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    response.setHeader('Pragma', 'no-cache');
+    response.setHeader('Expires', '0');
+    response.type('application/manifest+json').send(appBranding.getManifestJson());
+});
+app.get('/', sendSpaIndexHtml);
+app.get('/index.html', sendSpaIndexHtml);
+// Serve public files (like api-docs.html)
+app.use(express.static(path.join(APP_ROOT, 'public')));
+// Static files served after API routes
+// Add cache control: HTML files should not be cached, but assets can be cached
+app.use(express.static(path.join(APP_ROOT, 'dist'), {
+    setHeaders: (res, filePath) => {
+        if (filePath.endsWith('.html')) {
+            // Prevent HTML caching to avoid service worker issues after builds
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Pragma', 'no-cache');
+            res.setHeader('Expires', '0');
+        }
+        else if (filePath.match(/\.(js|css|woff2?|ttf|eot|svg|png|jpg|jpeg|gif|ico)$/)) {
+            // Cache static assets for 1 year (they have hashed names)
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+    }
+}));
+// API Routes (protected)
+// /api/config endpoint removed - no longer needed
+// Frontend now uses window.location for WebSocket URLs
+// Chat uploads live under /api/assets (server/modules/assets), which stores
+// images and general files in the global ~/.cloudcli/assets folder.
+// Serve React app for all other routes (excluding static files)
+app.get('*', (req, res) => {
+    // Skip requests for static assets (files with extensions)
+    if (path.extname(req.path)) {
+        return res.status(404).send('Not found');
+    }
+    sendSpaIndexHtml(req, res);
+});
+// global error middleware must be last
+app.use((err, _req, res, _next) => {
+    const { statusCode, body } = createErrorResponse(err);
+    if (statusCode >= 500) {
+        console.error(err);
+    }
+    return res.status(statusCode).json(body);
+});
+const SERVER_PORT = Number.parseInt(process.env.SERVER_PORT || '3001', 10);
+const HOST = process.env.HOST || '0.0.0.0';
+const DISPLAY_HOST = getConnectableHost(HOST);
+const VITE_PORT = process.env.VITE_PORT || 5173;
+const LOCAL_SERVER_MARKER_PATH = cloudcliStatePath('local-server.json');
+function getErrorCode(error) {
+    if (typeof error !== 'object' || error === null || !('code' in error)) {
+        return undefined;
+    }
+    return String(error.code);
+}
+function getErrorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
+}
+async function writeLocalServerMarker() {
+    const marker = {
+        pid: process.pid,
+        host: HOST,
+        port: Number.parseInt(String(SERVER_PORT), 10),
+        url: `http://${DISPLAY_HOST}:${SERVER_PORT}`,
+        installMode,
+        appRoot: APP_ROOT,
+        updatedAt: new Date().toISOString(),
+    };
+    await fsPromises.mkdir(path.dirname(LOCAL_SERVER_MARKER_PATH), { recursive: true });
+    await fsPromises.writeFile(LOCAL_SERVER_MARKER_PATH, JSON.stringify(marker, null, 2), 'utf8');
+}
+async function removeLocalServerMarker() {
+    try {
+        const raw = await fsPromises.readFile(LOCAL_SERVER_MARKER_PATH, 'utf8');
+        const marker = JSON.parse(raw);
+        if (marker.pid && marker.pid !== process.pid)
+            return;
+    }
+    catch (error) {
+        if (getErrorCode(error) === 'ENOENT')
+            return;
+    }
+    try {
+        await fsPromises.unlink(LOCAL_SERVER_MARKER_PATH);
+    }
+    catch (error) {
+        if (getErrorCode(error) !== 'ENOENT') {
+            console.warn('[WARN] Could not remove local server marker:', getErrorMessage(error));
+        }
+    }
+}
+// Initialize database and start server
+async function startServer() {
+    try {
+        // Initialize authentication database
+        await initializeDatabase();
+        // Configure Web Push (VAPID keys)
+        configureWebPush();
+        // Check if running in production mode (dist folder exists)
+        const distIndexPath = path.join(APP_ROOT, 'dist', 'index.html');
+        const isProduction = fs.existsSync(distIndexPath);
+        // Log Claude implementation mode
+        console.log(`${terminalTextStyles.info('[INFO]')} Using Claude Agents SDK for Claude integration`);
+        console.log('');
+        if (isProduction) {
+            console.log(`${terminalTextStyles.info('[INFO]')} To run in production mode, go to http://${DISPLAY_HOST}:${SERVER_PORT}`);
+        }
+        console.log(`${terminalTextStyles.info('[INFO]')} To run in development mode with hot-module replacement, go to http://${DISPLAY_HOST}:${VITE_PORT}`);
+        server.listen(SERVER_PORT, HOST, async () => {
+            const appInstallPath = APP_ROOT;
+            await writeLocalServerMarker().catch((error) => {
+                console.warn('[WARN] Could not write local server marker:', error.message);
+            });
+            console.log('');
+            console.log(terminalTextStyles.dim('═'.repeat(63)));
+            console.log(`  ${terminalTextStyles.bright('CloudCLI Server - Ready')}`);
+            console.log(terminalTextStyles.dim('═'.repeat(63)));
+            console.log('');
+            console.log(`${terminalTextStyles.info('[INFO]')} Server URL:  ${terminalTextStyles.bright('http://' + DISPLAY_HOST + ':' + SERVER_PORT)}`);
+            console.log(`${terminalTextStyles.info('[INFO]')} Installed at: ${terminalTextStyles.dim(appInstallPath)}`);
+            console.log(`${terminalTextStyles.tip('[TIP]')}  Run "cloudcli status" for full configuration details`);
+            console.log('');
+            // Expose the packaged task management CLI and host URL to user-run management commands.
+            const distRunner = path.join(APP_ROOT, 'dist-server', 'server', 'modules', 'task-continuations', 'cli', 'task-runner.js');
+            const srcRunner = path.join(APP_ROOT, 'server', 'modules', 'task-continuations', 'cli', 'task-runner.ts');
+            process.env.CLOUDCLI_TASK_RUNNER = fs.existsSync(distRunner) ? distRunner : srcRunner;
+            process.env.CLOUDCLI_API_URL = `http://${DISPLAY_HOST}:${SERVER_PORT}`;
+            // Start watching the projects folder for changes
+            await initializeSessionsWatcher();
+            // Sends anything that came due while the server was not running,
+            // then keeps polling.
+            initializeScheduledMessageDispatcher(providerRuntimeService);
+            // Recurring jobs: fires their next occurrence, marks stale ones
+            // missed, and records every attempt in the run history.
+            initializeScheduledJobDispatcher(providerRuntimeService);
+            // Start periodic auto-archive scheduler for historical sessions
+            sessionsAutoArchiveService.startScheduler();
+            // Off by default; frees storage from long-idle archived sessions.
+            sessionsStorageCleanupService.startScheduler();
+            // Start server-side plugin processes for enabled plugins
+            startEnabledPluginServers().catch(err => {
+                console.error('[Plugins] Error during startup:', err.message);
+            });
+            // Ensure managed MCP servers (like browser-use) are synced to all configured providers if enabled
+            await browserUseService.syncAgentMcpIfNeeded().catch((err) => {
+                console.warn('[Browser] Failed to sync agent MCP configuration during startup:', getErrorMessage(err));
+            });
+            // Recover results, verify accepted Codex turns, and start the async task worker.
+            const continuationWorker = await startTaskContinuationRuntime({
+                runtime: providerRuntimeService,
+            });
+            activeContinuationWorker = continuationWorker;
+            // Reconcile the scheduled-tasks MCP bridge when the feature is on,
+            // so engines installed after the toggle still get it.
+            await scheduledJobsSettingsService.syncAgentMcpIfNeeded().catch((err) => {
+                console.warn('[ScheduledJobs] Failed to sync MCP configuration during startup:', getErrorMessage(err));
+            });
+        });
+        let activeContinuationWorker = null;
+        const shutdownRuntimeServices = async () => {
+            activeContinuationWorker?.stop();
+            sessionsAutoArchiveService.stopScheduler();
+            sessionsStorageCleanupService.stopScheduler();
+            try {
+                await closeSessionsWatcher();
+            }
+            catch (err) {
+                console.error('[SessionsWatcher] Error closing watcher during shutdown:', getErrorMessage(err));
+            }
+            try {
+                closeScheduledMessageDispatcher();
+            }
+            catch (err) {
+                console.error('[ScheduledMessages] Error closing dispatcher during shutdown:', getErrorMessage(err));
+            }
+            try {
+                closeScheduledJobDispatcher();
+            }
+            catch (err) {
+                console.error('[ScheduledJobs] Error closing dispatcher during shutdown:', getErrorMessage(err));
+            }
+            try {
+                await browserUseService.stopAllSessions();
+            }
+            catch (err) {
+                console.error('[Browser] Error stopping sessions during shutdown:', getErrorMessage(err));
+            }
+            try {
+                await stopAllPlugins();
+            }
+            catch (err) {
+                console.error('[Plugins] Error stopping plugins during shutdown:', getErrorMessage(err));
+            }
+            try {
+                await removeLocalServerMarker();
+            }
+            catch (err) {
+                console.error('[Local Server] Error removing server marker during shutdown:', getErrorMessage(err));
+            }
+            try {
+                await shutdownZCodeRuntime();
+            }
+            catch (err) {
+                console.error('[ZCode] Error during protocol client shutdown:', getErrorMessage(err));
+            }
+            try {
+                // Wait for ACP children so process.exit cannot skip their SIGKILL fallback.
+                await closeAntigravityAcpSessions();
+            }
+            catch (err) {
+                console.error('[Antigravity] Error closing ACP sessions during shutdown:', getErrorMessage(err));
+            }
+            try {
+                // The Codex processes that stay alive between rounds must not
+                // outlive the host.
+                closeCodexResidentSessions();
+            }
+            catch (err) {
+                console.error('[Codex] Error closing the resident sessions during shutdown:', getErrorMessage(err));
+            }
+            try {
+                // Likewise the Claude processes kept for the next turn or for
+                // background work: closing stdin is the CLI's own signal to
+                // wind down, ahead of the exit below.
+                closeClaudeResidentSessions();
+            }
+            catch (err) {
+                console.error('[Claude] Error closing the resident sessions during shutdown:', getErrorMessage(err));
+            }
+            process.exit(0);
+        };
+        process.on('SIGTERM', () => void shutdownRuntimeServices());
+        process.on('SIGINT', () => void shutdownRuntimeServices());
+    }
+    catch (error) {
+        console.error('[ERROR] Failed to start server:', error);
+        process.exit(1);
+    }
+}
+startServer();
+//# sourceMappingURL=index.js.map

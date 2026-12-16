@@ -1,6 +1,6 @@
+import { cloudcliStatePath } from '@/cloudcli-state.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 // cross-spawn: drop-in spawn with Windows .cmd/PATHEXT resolution.
@@ -125,7 +125,7 @@ const DEFAULT_SETTINGS: BrowserUseSettings = {
 };
 const AGENT_OWNER_ID = 'agent';
 const USER_OWNER_ID = 'user';
-const BROWSER_USE_ROOT = path.join(os.homedir(), '.cloudcli', 'browser-use');
+const BROWSER_USE_ROOT = cloudcliStatePath('browser-use');
 const PROFILE_ROOT = path.join(BROWSER_USE_ROOT, 'profiles');
 // Dedicated out-of-repo npm project. Playwright installed here survives the
 // repository's npm install/prune cycles, which drop the --no-save copy.
@@ -599,6 +599,9 @@ export const browserUseService = {
   },
 
   async registerAgentMcp() {
+    if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
+      return { name: MCP_SERVER_NAME, command: '', args: [], results: [] };
+    }
     const { command, args } = getMcpCommand();
     await Promise.all(LEGACY_MCP_SERVER_NAMES.map((name) => removeMcpServerFromAllProviders(name)));
     const results = await providerMcpService.addMcpServerToAllProviders({
@@ -621,6 +624,9 @@ export const browserUseService = {
    * to ensure newly added providers or freshly installed clients stay in sync.
    */
   async syncAgentMcpIfNeeded() {
+    if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
+      return { synced: false as const, reason: 'disabled' };
+    }
     const settings = readSettings();
     if (!settings.enabled) {
       return { synced: false, reason: 'disabled' };
@@ -635,6 +641,9 @@ export const browserUseService = {
   },
 
   async unregisterAgentMcp() {
+    if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
+      return { name: MCP_SERVER_NAME, results: [] };
+    }
     const results = (await Promise.all(
       [MCP_SERVER_NAME, ...LEGACY_MCP_SERVER_NAMES].map((name) => removeMcpServerFromAllProviders(name)),
     )).flat();

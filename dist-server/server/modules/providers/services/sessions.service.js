@@ -1,0 +1,962 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { projectsDb, sessionsDb } from '../../../modules/database/index.js';
+import { broadcastSessionRemoved, broadcastSessionUpserted, chatRunRegistry } from '../../../modules/websocket/index.js';
+import { providerRegistry } from '../../../modules/providers/provider.registry.js';
+import { providerRuntimeService } from '../../../modules/providers/services/provider-runtime.service.js';
+import { listBusyClaudeCliSessions } from '../../../modules/providers/services/claude-cli-liveness.service.js';
+import { providerCapabilitiesService } from '../../../modules/providers/services/provider-capabilities.service.js';
+import { sessionHistoryCache } from '../../../modules/providers/services/session-history-cache.service.js';
+import { getReportedClaudeContextWindow, rememberClaudeContextWindow, } from '../../../modules/providers/services/claude-usage.js';
+import { AppError, createNormalizedMessage, normalizeProjectPath, removePathIfExists, sliceTailPage, } from '../../../shared/utils.js';
+const MAX_CLOUDCLI_SESSION_NAME_CHARS = 40;
+/**
+ * How long a `clientRequestId` keeps pointing at the session it allocated.
+ *
+ * Long enough to absorb every duplicate that a single user action can produce
+ * (double click, retried fetch, a second tab replaying the same submit), short
+ * enough that the map stays a handful of entries.
+ */
+const CREATE_SESSION_IDEMPOTENCY_TTL_MS = 5 * 60 * 1000;
+/**
+ * Sessions already allocated for a `clientRequestId`, keyed by that id.
+ *
+ * The composer cannot allocate a session id itself (the id must be
+ * database-backed before the first `chat.send`), so a send that is submitted
+ * twice would otherwise open two conversations for one message. The client
+ * stamps one id per submit attempt and this map turns every repeat of that
+ * attempt into the same answer.
+ */
+const createdSessionsByClientRequestId = new Map();
+function readIdempotentSession(clientRequestId, now) {
+    const recorded = createdSessionsByClientRequestId.get(clientRequestId);
+    if (!recorded) {
+        return null;
+    }
+    if (recorded.expiresAt <= now) {
+        createdSessionsByClientRequestId.delete(clientRequestId);
+        return null;
+    }
+    // The recorded session can be deleted inside the TTL window; replaying a row
+    // that no longer exists would send the user to a dead conversation, so the
+    // request falls through and allocates a fresh one.
+    if (!sessionsDb.getSessionById(recorded.result.sessionId)) {
+        createdSessionsByClientRequestId.delete(clientRequestId);
+        return null;
+    }
+    return recorded.result;
+}
+function rememberIdempotentSession(clientRequestId, result, now) {
+    // Expired entries are dropped on write so the map never outgrows the
+    // requests actually in flight; there is no separate sweep timer.
+    for (const [key, recorded] of createdSessionsByClientRequestId) {
+        if (recorded.expiresAt <= now) {
+            createdSessionsByClientRequestId.delete(key);
+        }
+    }
+    createdSessionsByClientRequestId.set(clientRequestId, {
+        result,
+        expiresAt: now + CREATE_SESSION_IDEMPOTENCY_TTL_MS,
+    });
+}
+/**
+ * Derives the initial session name from the first message: the first sentence
+ * (first line when it has no terminator), capped in length. Word-splitting is
+ * not usable here — Chinese text has no spaces, so the old word-based rule
+ * turned a whole message into the title.
+ */
+function buildCloudCliSessionName(initialMessage) {
+    const firstLine = initialMessage
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find(Boolean) ?? '';
+    // Leading terminators describe nothing ("？？？为什么崩" is about the crash),
+    // and would otherwise cut the first sentence to nothing. The Latin period is
+    // left out on purpose: "1." and "e.g." would otherwise gut the name.
+    const stripped = firstLine.replace(/^[。？！；?!;\s]+/, '');
+    const [firstSentence] = (stripped || firstLine).split(/[。？！；?!;]/);
+    return (firstSentence ?? '').trim().slice(0, MAX_CLOUDCLI_SESSION_NAME_CHARS)
+        || 'Untitled Session';
+}
+/**
+ * Removes provider-native files and storage records when a session is hard-deleted.
+ */
+async function cleanupProviderNativeSession(session) {
+    let removed = false;
+    const nativeSessionId = session.provider_session_id || session.session_id;
+    try {
+        const provider = providerRegistry.resolveProvider(session.provider);
+        if (provider.sessions.cleanupSession) {
+            removed = await provider.sessions.cleanupSession(nativeSessionId, session.jsonl_path);
+        }
+        else if (session.jsonl_path) {
+            removed = await removePathIfExists(session.jsonl_path);
+        }
+    }
+    catch {
+        if (session.jsonl_path) {
+            removed = await removePathIfExists(session.jsonl_path);
+        }
+    }
+    return removed;
+}
+/**
+ * Cleans up provider-native storage (transcripts, brain directories, summary DB rows)
+ * for an entire project path when a project is permanently deleted.
+ */
+async function cleanupProviderProjectStorage(projectPath) {
+    const normalizedPath = normalizeProjectPath(projectPath);
+    if (!normalizedPath || normalizedPath === path.parse(normalizedPath).root) {
+        return;
+    }
+    const providers = providerRegistry.listProviders();
+    for (const provider of providers) {
+        try {
+            if (provider.sessions.cleanupProjectStorage) {
+                await provider.sessions.cleanupProjectStorage(normalizedPath);
+            }
+        }
+        catch (err) {
+            console.warn(`[SessionsService] Failed to clean up ${provider.id} project storage:`, err);
+        }
+    }
+}
+/**
+ * Archive rows need a stable project label even when the owning project is not
+ * part of the active sidebar payload. This lightweight resolver keeps the
+ * archive API self-contained while still matching the project's stored display
+ * name when one exists.
+ */
+function resolveProjectDisplayName(projectPath, customProjectName) {
+    const trimmedCustomName = typeof customProjectName === 'string' ? customProjectName.trim() : '';
+    if (trimmedCustomName.length > 0) {
+        return trimmedCustomName;
+    }
+    if (!projectPath) {
+        return 'Unknown Project';
+    }
+    return path.basename(projectPath) || projectPath;
+}
+/**
+ * Archives or permanently deletes a session whose work is over.
+ *
+ * The caller has already closed the admission and checked that nothing is
+ * running, so this only performs the action and reports it.
+ */
+async function archiveOrDeleteResolvedSession(session, resolvedSessionId, options) {
+    if (!options.force) {
+        sessionsDb.updateSessionIsArchived(resolvedSessionId, true);
+        // The initiating client cleans up its own list; the broadcast is for the
+        // other connected clients (idempotent for the initiator).
+        broadcastSessionRemoved([resolvedSessionId]);
+        return {
+            sessionId: resolvedSessionId,
+            action: 'archived',
+            deletedFromDisk: false,
+        };
+    }
+    let removedFromDisk = false;
+    if (options.deletedFromDisk) {
+        removedFromDisk = await cleanupProviderNativeSession(session);
+        // Every file the conversation has lived in, not just the one the row
+        // points at now: editing a message on a provider that rewinds by
+        // branching moves the session onto a copy and leaves the earlier
+        // transcript behind. Deleting only the current one would leave the
+        // replaced turns on disk, and unreachable through the app.
+        const transcripts = [
+            ...(session.jsonl_path ? [session.jsonl_path] : []),
+            ...sessionsDb.getSupersededTranscriptPaths(resolvedSessionId),
+        ];
+        for (const transcript of transcripts) {
+            removedFromDisk = (await removePathIfExists(transcript)) || removedFromDisk;
+        }
+    }
+    sessionsDb.clearSupersededProviderSessions(resolvedSessionId);
+    const deleted = sessionsDb.deleteSessionById(resolvedSessionId);
+    if (!deleted) {
+        throw new AppError(`Session "${resolvedSessionId}" was not found.`, {
+            code: 'SESSION_NOT_FOUND',
+            statusCode: 404,
+        });
+    }
+    broadcastSessionRemoved([resolvedSessionId]);
+    return {
+        sessionId: resolvedSessionId,
+        action: 'deleted',
+        deletedFromDisk: removedFromDisk,
+    };
+}
+/**
+ * Application service for provider-backed session message operations.
+ *
+ * Callers pass a provider id and this service resolves the concrete provider
+ * class, keeping normalization/history call sites decoupled from implementation
+ * file layout.
+ */
+/**
+ * Reads one earlier part of a conversation — a provider transcript the
+ * session's context was cleared off — as the rows shown above the marker.
+ *
+ * The part never changes again, so it is cached under a key of its own next
+ * to the session's live transcript. Its rows lose their transcript anchors:
+ * an anchor is what "edit this message" and "fork from here" address, and
+ * neither can reach a transcript the session no longer runs on.
+ */
+async function readClearedContextSegment(sessionId, provider, projectPath, segment) {
+    const providerSessions = providerRegistry.resolveProvider(provider).sessions;
+    const loadFull = () => providerSessions.fetchHistory(sessionId, {
+        limit: null,
+        offset: 0,
+        projectPath,
+        providerSessionId: segment.providerSessionId,
+        transcriptPath: segment.jsonlPath ?? undefined,
+    });
+    // A reader that parses a per-session file cannot find this part without its
+    // path — it would fall back to the session's current transcript and read
+    // the wrong conversation. The path is missing only for a session cleared
+    // before the indexer saw its file, and only until the indexer does.
+    const readsTranscriptFile = provider === 'claude' || provider === 'codex';
+    const full = readsTranscriptFile && !segment.jsonlPath
+        ? null
+        : await sessionHistoryCache.getFullHistory({
+            sessionId: `${sessionId}\u0000${segment.providerSessionId}`,
+            transcriptPath: segment.jsonlPath,
+            loadFull,
+        }) ?? await loadFull();
+    const messages = (full?.messages ?? [])
+        .map((message) => ({ ...message, transcriptAnchorId: undefined }));
+    messages.push(createNormalizedMessage({
+        // Stable across reads, so the client can tell it already has this row.
+        id: `context_cleared_${segment.providerSessionId}`,
+        sessionId,
+        timestamp: segment.clearedAt,
+        provider,
+        kind: 'text',
+        role: 'assistant',
+        content: 'Context cleared',
+        contextCleared: true,
+    }));
+    return messages;
+}
+/**
+ * Reads a page of the transcript a session is running on now — its whole
+ * history, unless its context was cleared, in which case only what has run
+ * since the last clear.
+ */
+async function readCurrentContextHistory(session, requestedLimit, requestedOffset) {
+    const sessionId = session.session_id;
+    // App-created sessions that never produced a provider transcript yet
+    // (e.g. first message still streaming) simply have no history.
+    if (!session.provider_session_id) {
+        return {
+            messages: [],
+            total: 0,
+            hasMore: false,
+            offset: requestedOffset,
+            limit: requestedLimit,
+        };
+    }
+    const provider = session.provider;
+    const providerSessions = providerRegistry.resolveProvider(provider).sessions;
+    const providerSessionId = session.provider_session_id;
+    const projectPath = session.project_path ?? '';
+    // Claude and Codex history readers parse `jsonl_path` itself, so a page
+    // can be sliced from the stat-validated full-transcript cache instead of
+    // re-parsing the whole file per request. Cursor and OpenCode read their
+    // messages from elsewhere (store.db / shared SQLite), so that file's stat
+    // says nothing about their history — they stay on the direct path.
+    const transcriptPath = provider === 'claude' || provider === 'codex'
+        ? session.jsonl_path
+        : null;
+    const fullHistory = await sessionHistoryCache.getFullHistory({
+        sessionId,
+        transcriptPath,
+        loadFull: () => providerSessions.fetchHistory(sessionId, {
+            limit: null,
+            offset: 0,
+            projectPath,
+            providerSessionId,
+        }),
+    });
+    let result;
+    if (fullHistory) {
+        // Providers slice with this same helper, so a cached page is identical
+        // to what a direct `(limit, offset)` read would have returned.
+        const { page, hasMore } = sliceTailPage(fullHistory.messages, requestedLimit, Math.max(0, requestedOffset));
+        result = {
+            ...fullHistory,
+            messages: page,
+            hasMore,
+            offset: requestedOffset,
+            limit: requestedLimit,
+        };
+    }
+    else {
+        result = await providerSessions.fetchHistory(sessionId, {
+            limit: requestedLimit,
+            offset: requestedOffset,
+            projectPath,
+            providerSessionId,
+        });
+    }
+    return {
+        ...result,
+        messages: result.messages.map((message) => ({
+            ...message,
+            sessionId,
+        })),
+    };
+}
+export const sessionsService = {
+    /**
+     * Lists provider ids that can load session history and normalize live messages.
+     */
+    listProviderIds() {
+        return providerRegistry.listProviders().map((provider) => provider.id);
+    },
+    /**
+     * Returns app-facing ids for provider runs that are currently processing,
+     * plus every session whose background work outlived its turn, plus every
+     * session whose engine is running a turn of its own.
+     *
+     * This is intentionally status-only: callers that only need sidebar activity
+     * indicators should not attach to chat streams or request replayed messages.
+     */
+    async listRunningSessions() {
+        const entries = chatRunRegistry.listRunningRuns();
+        const runningById = new Map(entries.map((entry) => [entry.sessionId, entry]));
+        for (const provider of providerRegistry.listProviders()) {
+            for (const { sessionId, tasks, startedAt } of provider.runtime.listBackgroundWork?.() ?? []) {
+                const running = runningById.get(sessionId);
+                if (running) {
+                    running.tasks = tasks;
+                    continue;
+                }
+                entries.push({
+                    sessionId,
+                    provider: provider.id,
+                    startedAt: tasks.length ? Math.min(...tasks.map((task) => task.startedAt))
+                        : startedAt ?? chatRunRegistry.getRun(sessionId)?.startedAt ?? Date.now(),
+                    // The completed run stays in the registry for a while, and a client
+                    // that subscribes with its lastSeq replays the tail it missed.
+                    lastSeq: chatRunRegistry.getRun(sessionId)?.lastSeq ?? 0,
+                    background: true,
+                    // Only the runtime knows whether `abort` can still reach this work
+                    // (an OpenCode report turn can be stopped, a lone command cannot).
+                    canInterrupt: provider.runtime.backgroundTasks?.canInterrupt?.(sessionId) ?? false,
+                    tasks,
+                });
+            }
+        }
+        // The chat-run registry only knows about turns CloudCLI drives itself, so
+        // without this a session working under the Claude CLI — including one
+        // CloudCLI spawned for its own Shell view — looks idle. A session already
+        // listed above keeps its richer entry.
+        for (const live of await listBusyClaudeCliSessions()) {
+            const session = sessionsDb.getSessionByProviderSessionId(live.providerSessionId);
+            if (!session || runningById.has(session.session_id)) {
+                continue;
+            }
+            entries.push({
+                sessionId: session.session_id,
+                provider: session.provider,
+                startedAt: live.startedAt,
+                lastSeq: chatRunRegistry.getRun(session.session_id)?.lastSeq ?? 0,
+                // There is no run here to abort: the turn belongs to a CLI process
+                // CloudCLI does not own, so it can be reported but not interrupted.
+                canInterrupt: false,
+                statusText: 'Running in the Claude CLI',
+            });
+            runningById.set(session.session_id, entries[entries.length - 1]);
+        }
+        // The engine keeps running turns of its own on a session: the report turn
+        // a background task's notification wakes after the turn that launched it
+        // ended, and a turn that keeps going after its CloudCLI run failed. Neither
+        // touches the chat-run registry, so without this the page showed the
+        // session idle while its transcript kept growing. There is no run to abort,
+        // so these are reported but not interruptible.
+        for (const provider of providerRegistry.listProviders()) {
+            for (const turn of provider.runtime.listEngineTurns?.() ?? []) {
+                const session = sessionsDb.getSessionByProviderSessionId(turn.engineSessionId);
+                if (!session || runningById.has(session.session_id)) {
+                    continue;
+                }
+                entries.push({
+                    sessionId: session.session_id,
+                    provider: provider.id,
+                    startedAt: turn.startedAt,
+                    lastSeq: chatRunRegistry.getRun(session.session_id)?.lastSeq ?? 0,
+                    canInterrupt: false,
+                });
+                runningById.set(session.session_id, entries[entries.length - 1]);
+            }
+        }
+        // The engine is the only one that knows whether it picked a queued input
+        // up, so the entry says whether the conversation is waiting for the engine
+        // or working on the round.
+        return entries.map((entry) => {
+            const activity = providerRuntimeService.getSessionActivity(entry.sessionId);
+            if (!activity) {
+                return entry;
+            }
+            return { ...entry, queued: activity.queued, reporting: activity.reporting };
+        });
+    },
+    /**
+     * Returns the active conversation feed in true global activity order.
+     */
+    listRecentSessions(limit, offset) {
+        const page = sessionsDb.getRecentSessionsPage(limit, offset);
+        const projectCache = new Map();
+        const conversations = page.sessions.map((session) => {
+            const projectPath = session.project_path?.trim() ? session.project_path : null;
+            let project = null;
+            if (projectPath) {
+                if (!projectCache.has(projectPath)) {
+                    projectCache.set(projectPath, projectsDb.getProjectPath(projectPath));
+                }
+                project = projectCache.get(projectPath) ?? null;
+            }
+            return {
+                sessionId: session.session_id,
+                provider: session.provider,
+                projectId: project?.project_id ?? null,
+                projectDisplayName: resolveProjectDisplayName(projectPath, project?.custom_project_name),
+                sessionTitle: session.custom_name?.trim() || session.session_id,
+                lastActivity: session.updated_at ?? session.created_at ?? null,
+                isPinned: Boolean(session.isPinned),
+            };
+        });
+        return {
+            conversations,
+            total: page.total,
+            hasMore: offset + conversations.length < page.total,
+        };
+    },
+    /**
+     * Resolves the provider-native session id a runtime needs for resume.
+     *
+     * Callers hand provider runtimes the stable app session id; the provider
+     * CLIs/SDKs only understand their own native id, which lives on the session
+     * row. Ids without a row are assumed to be provider-native already (direct
+     * API callers that reference sessions the watcher has not indexed yet).
+     */
+    resolveProviderSessionId(sessionId) {
+        if (!sessionId) {
+            return null;
+        }
+        const session = sessionsDb.getSessionById(sessionId);
+        return session ? session.provider_session_id : sessionId;
+    },
+    /**
+     * The engine transcript recorded for an app session, or null before the
+     * session synchronizer has indexed it.
+     */
+    resolveTranscriptPath(sessionId) {
+        return sessionsDb.getSessionById(sessionId)?.jsonl_path ?? null;
+    },
+    /**
+     * Normalizes one provider-native event into frontend session message events.
+     */
+    normalizeMessage(providerName, raw, sessionId) {
+        return providerRegistry.resolveProvider(providerName).sessions.normalizeMessage(raw, sessionId);
+    },
+    /**
+     * Allocates a stable app-facing session id before any provider run happens.
+     *
+     * This is the entry point of the session gateway: the frontend calls this
+     * (via `POST /api/providers/sessions`) when the user starts a brand-new
+     * chat, navigates to the returned id immediately, and the id never changes
+     * for the lifetime of the conversation. The provider-native id is mapped to
+     * this row later, when the provider runtime announces it mid-run. Its title
+     * comes directly from the first visible CloudCLI message — its first
+     * sentence, capped — and stays followable: once the engine generates its own
+     * title, a later synchronizer pass replaces this one (unless the user
+     * renames the session).
+     */
+    createAppSession(provider, projectPath, initialMessage, options = {}) {
+        const normalizedProjectPath = projectPath.trim();
+        if (!normalizedProjectPath) {
+            throw new AppError('projectPath is required.', {
+                code: 'PROJECT_PATH_REQUIRED',
+                statusCode: 400,
+            });
+        }
+        // One submit attempt may reach this route several times (double click,
+        // fetch retry, a duplicate frame from another tab). Replaying the first
+        // answer is what keeps one message from opening several conversations.
+        const clientRequestId = options.clientRequestId?.trim() || null;
+        const now = Date.now();
+        if (clientRequestId) {
+            const alreadyCreated = readIdempotentSession(clientRequestId, now);
+            if (alreadyCreated) {
+                return alreadyCreated;
+            }
+        }
+        const sessionId = randomUUID();
+        const sessionName = buildCloudCliSessionName(initialMessage);
+        sessionsDb.createAppSession(sessionId, provider, normalizedProjectPath, sessionName);
+        const result = {
+            sessionId,
+            provider,
+            projectPath: normalizedProjectPath,
+            sessionName,
+        };
+        if (clientRequestId) {
+            rememberIdempotentSession(clientRequestId, result, now);
+        }
+        return result;
+    },
+    /**
+     * Branches a session into an independent one containing its conversation up
+     * to `upToAnchorId` (the whole thing when omitted).
+     *
+     * The source is left completely untouched — this is the "try two approaches"
+     * action, not a destructive one.
+     */
+    async forkSessionById(sessionId, options = {}) {
+        const source = sessionsDb.getSessionById(sessionId);
+        if (!source) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        const provider = source.provider;
+        const fork = providerRegistry.resolveProvider(provider).fork;
+        if (!fork) {
+            throw new AppError(`Sessions cannot be forked for provider "${provider}".`, {
+                code: 'FORK_NOT_SUPPORTED',
+                statusCode: 409,
+            });
+        }
+        // A session that has never run has no transcript to copy, so there is
+        // nothing a fork of it could resume from. An empty `jsonl_path` is fine:
+        // ZCode and OpenCode keep conversations in their own engine stores, and
+        // their fork facets never touch the file.
+        if (!source.provider_session_id) {
+            throw new AppError('This session has not produced a transcript yet.', {
+                code: 'FORK_SOURCE_NOT_READY',
+                statusCode: 409,
+            });
+        }
+        const sessionName = options.title?.trim()
+            || `${source.custom_name?.trim() || 'Session'} (fork)`;
+        const forked = await fork.forkSession({
+            providerSessionId: source.provider_session_id,
+            // Engine-stored sessions (ZCode, OpenCode) carry no transcript path and
+            // their facets never touch one; file-backed providers validate the file.
+            jsonlPath: source.jsonl_path ?? '',
+            projectPath: source.project_path ?? '',
+            upToAnchorId: options.upToAnchorId,
+            title: sessionName,
+        });
+        const forkSessionId = randomUUID();
+        sessionsDb.createForkedSession({
+            sessionId: forkSessionId,
+            provider,
+            projectPath: source.project_path ?? '',
+            customName: sessionName,
+            // A typed fork title is user intent; the auto-derived "(fork)" name
+            // stays followable so the engine can replace it with its own.
+            nameLocked: Boolean(options.title?.trim()),
+            providerSessionId: forked.providerSessionId,
+            jsonlPath: forked.jsonlPath,
+            forkedFromSessionId: sessionId,
+            // A fork that silently dropped to the catalog default would answer
+            // differently from the conversation it was branched from.
+            model: source.model,
+            effort: source.effort,
+            permissionMode: source.permission_mode,
+        });
+        // The fork resumes the same conversation under a new provider session id,
+        // so the window the SDK reported for the source would no longer be found.
+        // Without it the page's first reading measures a 1M conversation against
+        // the 200k default until the fork's first turn reports its own.
+        if (provider === 'claude') {
+            const reportedWindow = getReportedClaudeContextWindow(source.provider_session_id);
+            if (reportedWindow) {
+                rememberClaudeContextWindow(forked.providerSessionId, reportedWindow);
+            }
+        }
+        await broadcastSessionUpserted(forkSessionId);
+        return {
+            sessionId: forkSessionId,
+            provider,
+            projectPath: source.project_path ?? '',
+            sessionName,
+        };
+    },
+    /**
+     * Resolves the provider-native id only for an explicit user copy action.
+     * Normal session payloads continue to expose only the stable app id.
+     */
+    getProviderSessionId(sessionId) {
+        const session = sessionsDb.getSessionById(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        if (!session.provider_session_id) {
+            throw new AppError('This session ID is not available yet.', {
+                code: 'PROVIDER_SESSION_ID_NOT_AVAILABLE',
+                statusCode: 409,
+            });
+        }
+        return session.provider_session_id;
+    },
+    /**
+     * Fetches persisted history by app session id.
+     *
+     * Provider and provider-specific lookup hints are resolved from the indexed
+     * session metadata in the database. The provider adapter receives the
+     * provider-native session id (the one written into transcripts on disk),
+     * and every returned message is remapped back to the app session id so
+     * provider ids never reach the frontend.
+     */
+    /**
+     * Resolves where a conversation must resume from so that one already-sent
+     * message, and everything after it, is replaced.
+     *
+     * Returns `null` when the provider cannot do this at all, which is how the
+     * chat gateway knows to refuse the request rather than silently sending the
+     * edit as a new message at the end of the conversation.
+     */
+    async resolveEditAnchor(sessionId, anchorId) {
+        const session = sessionsDb.getSessionById(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        const sessions = providerRegistry.resolveProvider(session.provider).sessions;
+        if (!sessions.resolveEditAnchor) {
+            return null;
+        }
+        return sessions.resolveEditAnchor(sessionId, anchorId);
+    },
+    /**
+     * Whether editing a message on this session's provider means rewinding it on
+     * disk first, rather than handing the anchor to the runtime as a resume
+     * option.
+     *
+     * Answering this without doing anything is the point: the rewind moves the
+     * session onto a different provider transcript and cannot be undone, so the
+     * gateway has to know which shape the run takes before it commits to one.
+     */
+    providerRewindsForEdit(sessionId) {
+        const session = sessionsDb.getSessionById(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        return Boolean(providerRegistry.resolveProvider(session.provider).sessions.rewindSession);
+    },
+    /**
+     * Rewinds a session on disk so `keepThroughId` is the last row it holds.
+     *
+     * Only call this once the run is admitted — see `providerRewindsForEdit`.
+     */
+    async rewindSessionForEdit(sessionId, keepThroughId) {
+        const session = sessionsDb.getSessionById(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        const sessions = providerRegistry.resolveProvider(session.provider).sessions;
+        await sessions.rewindSession?.(sessionId, keepThroughId);
+    },
+    /**
+     * Clears a session's context. The session keeps its id, its name and its
+     * whole visible history; the next message starts a new provider session, so
+     * the model reads none of what came before.
+     *
+     * `cleared` is false when there was nothing to clear — the session has not
+     * run since it was created or last cleared. Refused while the session is
+     * working: a turn or background task still writing to the old transcript
+     * would be answering into a context the user has already left.
+     */
+    async clearSessionContext(sessionId) {
+        const session = sessionsDb.getSessionById(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        const provider = session.provider;
+        if (!providerCapabilitiesService.getProviderCapabilities(provider)?.supportsContextClearing) {
+            throw new AppError(`Context cannot be cleared for provider "${provider}".`, {
+                code: 'CONTEXT_CLEAR_NOT_SUPPORTED',
+                statusCode: 409,
+            });
+        }
+        const hasBackgroundWork = (providerRegistry.resolveProvider(provider).runtime.listBackgroundWork?.() ?? [])
+            .some((entry) => entry.sessionId === sessionId);
+        if (chatRunRegistry.isProcessing(sessionId) || hasBackgroundWork) {
+            throw new AppError('Wait for the session to finish, or stop it, before clearing its context.', {
+                code: 'SESSION_BUSY',
+                statusCode: 409,
+            });
+        }
+        // A session cleared seconds after a turn may not have been indexed yet,
+        // and the transcript path is what the earlier conversation is read back
+        // through. Index what was written since the session began, so the path is
+        // on the row before the row lets go of it. Best effort: the indexer also
+        // records the path when it meets the file later.
+        if (session.provider_session_id && !session.jsonl_path) {
+            try {
+                await providerRegistry.resolveProvider(provider).sessionSynchronizer
+                    .synchronize(new Date(session.created_at));
+            }
+            catch (error) {
+                console.warn(`[Sessions] Could not index session ${sessionId} before clearing its context:`, error);
+            }
+        }
+        const cleared = sessionsDb.clearProviderSessionContext(sessionId);
+        if (cleared) {
+            // The cached transcript is the one the session just left.
+            sessionHistoryCache.invalidate(sessionId);
+            await broadcastSessionUpserted(sessionId);
+        }
+        return { sessionId, cleared };
+    },
+    async fetchHistory(sessionId, options = {}) {
+        const session = sessionsDb.getSessionById(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        const provider = session.provider;
+        const projectPath = session.project_path ?? '';
+        const requestedLimit = options.limit ?? null;
+        const requestedOffset = options.offset ?? 0;
+        // A session whose context was cleared reads as one conversation: every
+        // earlier part, each closed by its marker, then whatever has run since.
+        const clearedSegments = sessionsDb.getClearedContextSegments(sessionId);
+        if (clearedSegments.length > 0) {
+            const messages = [];
+            for (const segment of clearedSegments) {
+                messages.push(...await readClearedContextSegment(sessionId, provider, projectPath, segment));
+            }
+            // Nothing has run since the last clear until the next run announces its
+            // provider session, and an explicit null usage says so — leaving it out
+            // would let the client keep showing the cleared context's numbers.
+            let tokenUsage = null;
+            if (session.provider_session_id) {
+                const current = await readCurrentContextHistory(session, null, 0);
+                messages.push(...current.messages);
+                tokenUsage = current.tokenUsage;
+            }
+            const { page, hasMore } = sliceTailPage(messages, requestedLimit, Math.max(0, requestedOffset));
+            return {
+                messages: page.map((message) => ({ ...message, sessionId })),
+                total: messages.length,
+                hasMore,
+                offset: requestedOffset,
+                limit: requestedLimit,
+                tokenUsage,
+            };
+        }
+        return readCurrentContextHistory(session, requestedLimit, requestedOffset);
+    },
+    /**
+     * Reads what one agent of a workflow run did, for the card that opened it.
+     *
+     * Not found covers both a provider that spawns no workflow agents and a run
+     * that left no transcript for this agent: either way there is nothing to
+     * show, and the card says so in one line.
+     */
+    async readWorkflowAgentActivity(sessionId, runId, agentId) {
+        const session = sessionsDb.getSessionById(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        const sessions = providerRegistry.resolveProvider(session.provider).sessions;
+        const activity = await sessions.readWorkflowAgentActivity?.(sessionId, runId, agentId);
+        if (!activity) {
+            throw new AppError(`Workflow agent "${agentId}" was not found.`, {
+                code: 'WORKFLOW_AGENT_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        return activity;
+    },
+    /**
+     * Resolves one session (by app id, falling back to the provider-native id)
+     * to its metadata plus the owning project.
+     *
+     * This backs deep links like `/session/:sessionId`: the frontend's paginated
+     * project payloads only carry each project's first session page, so a
+     * session opened directly by URL may not be present client-side at all —
+     * this lookup is the authoritative way to learn which project owns it.
+     */
+    getSessionDetailsById(sessionId) {
+        const session = sessionsDb.getSessionById(sessionId) ?? sessionsDb.getSessionByProviderSessionId(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        const projectPath = session.project_path?.trim() ? session.project_path : null;
+        const project = projectPath ? projectsDb.getProjectPath(projectPath) : null;
+        return {
+            sessionId: session.session_id,
+            provider: session.provider,
+            summary: session.custom_name?.trim() || '',
+            createdAt: session.created_at ?? null,
+            updatedAt: session.updated_at ?? null,
+            lastActivity: session.updated_at ?? session.created_at ?? null,
+            isArchived: Boolean(session.isArchived),
+            project: project && projectPath
+                ? {
+                    projectId: project.project_id,
+                    path: projectPath,
+                    fullPath: projectPath,
+                    displayName: resolveProjectDisplayName(projectPath, project.custom_project_name),
+                    isStarred: Boolean(project.isStarred),
+                    isArchived: Boolean(project.isArchived),
+                }
+                : null,
+        };
+    },
+    /**
+     * Returns archived sessions with enough project metadata for the sidebar to
+     * group, filter, open, and restore them without a per-row follow-up query.
+     */
+    listArchivedSessions() {
+        const archivedSessions = sessionsDb.getArchivedSessions();
+        const projectCache = new Map();
+        return archivedSessions.map((session) => {
+            const projectPath = session.project_path?.trim() ? session.project_path : null;
+            let project = null;
+            if (projectPath) {
+                if (!projectCache.has(projectPath)) {
+                    projectCache.set(projectPath, projectsDb.getProjectPath(projectPath));
+                }
+                project = projectCache.get(projectPath) ?? null;
+            }
+            return {
+                sessionId: session.session_id,
+                provider: session.provider,
+                projectId: project?.project_id ?? null,
+                projectPath,
+                projectDisplayName: resolveProjectDisplayName(projectPath, project?.custom_project_name),
+                sessionTitle: session.custom_name?.trim() || session.session_id,
+                createdAt: session.created_at ?? null,
+                updatedAt: session.updated_at ?? null,
+                lastActivity: session.updated_at ?? session.created_at ?? null,
+                isProjectArchived: Boolean(project?.isArchived),
+            };
+        });
+    },
+    /**
+     * Archives or permanently deletes one persisted session row by id.
+     *
+     * Soft-delete mirrors the project behavior by toggling `isArchived` so the
+     * row disappears from active lists but remains restorable. Force-delete
+     * optionally removes the transcript file before deleting the database row.
+     */
+    async deleteOrArchiveSessionById(sessionId, options = {}) {
+        const session = sessionsDb.getSessionById(sessionId) ?? sessionsDb.getSessionByProviderSessionId(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        const resolvedSessionId = session.session_id;
+        // A conversation with work in flight cannot be archived away: the work
+        // would keep running against a session the user can no longer see. The
+        // admission closes first, so no run starts between the check and the
+        // action.
+        providerRuntimeService.closeSessionAdmission(resolvedSessionId);
+        let keepAdmissionClosed = false;
+        try {
+            if (providerRuntimeService.hasSessionWork(resolvedSessionId)) {
+                throw new AppError('This conversation still has work running — a background task or a report the engine is still making. '
+                    + 'Wait for it to finish, or stop it, before archiving the conversation.', { code: 'SESSION_HAS_ACTIVE_WORK', statusCode: 409 });
+            }
+            // An idle resident process is closed with the conversation, so the
+            // engine does not keep working for a session that is gone. The
+            // admission stays closed until the action is done.
+            providerRuntimeService.releaseSession(resolvedSessionId);
+            const result = await archiveOrDeleteResolvedSession(session, resolvedSessionId, options);
+            // A deleted conversation is gone for good; an archived one opens again
+            // when it is restored.
+            keepAdmissionClosed = result.action === 'deleted';
+            return result;
+        }
+        finally {
+            if (!keepAdmissionClosed) {
+                providerRuntimeService.openSessionAdmission(resolvedSessionId);
+            }
+        }
+    },
+    /**
+     * Restores one archived session back into the active sidebar lists.
+     */
+    restoreSessionById(sessionId) {
+        const session = sessionsDb.getSessionById(sessionId) ?? sessionsDb.getSessionByProviderSessionId(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        sessionsDb.updateSessionIsArchived(session.session_id, false);
+        return { sessionId: session.session_id, isArchived: false };
+    },
+    /**
+     * Renames one session by id without requiring the caller to pass provider.
+     *
+     * A user rename locks the name: engine-generated titles never overwrite it.
+     */
+    renameSessionById(sessionId, summary) {
+        const session = sessionsDb.getSessionById(sessionId) ?? sessionsDb.getSessionByProviderSessionId(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        sessionsDb.updateSessionCustomName(session.session_id, summary, { lockName: true });
+        return { sessionId: session.session_id, summary };
+    },
+    /**
+     * Pins or unpins one session by id. Sets the flag rather than toggling it,
+     * so a retried request cannot flip it back.
+     */
+    setSessionPinnedById(sessionId, isPinned) {
+        const session = sessionsDb.getSessionById(sessionId) ?? sessionsDb.getSessionByProviderSessionId(sessionId);
+        if (!session) {
+            throw new AppError(`Session "${sessionId}" was not found.`, {
+                code: 'SESSION_NOT_FOUND',
+                statusCode: 404,
+            });
+        }
+        sessionsDb.updateSessionIsPinned(session.session_id, isPinned);
+        return { sessionId: session.session_id, isPinned };
+    },
+    /**
+     * Cleans up provider-native storage (transcripts, brain directories, summary DB rows)
+     * for an entire project path when a project is permanently deleted.
+     */
+    async deleteProviderProjectStorage(projectPath) {
+        await cleanupProviderProjectStorage(projectPath);
+    },
+};
+//# sourceMappingURL=sessions.service.js.map

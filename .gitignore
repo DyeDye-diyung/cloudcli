@@ -6,11 +6,10 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-# Build outputs
-dist/
-dist-server/
+# Build outputs (dist/ and dist-server/ intentionally tracked on this legacy rollback artifact branch)
 dist-server.next/
 dist-server.old/
+*.map
 dist-ssr/
 build/
 out/

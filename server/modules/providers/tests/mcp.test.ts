@@ -331,7 +331,7 @@ test('providerMcpService global adder writes to all providers and rejects unsupp
     const zcodeProject = await readJson(path.join(workspacePath, 'zcode.json'));
     assert.ok(((zcodeProject.mcp as Record<string, unknown>).servers as Record<string, unknown>)['global-http']);
 
-    const antigravityProject = await readJson(path.join(workspacePath, '.gemini', 'mcp_config.json'));
+    const antigravityProject = await readJson(path.join(workspacePath, '.agents', 'mcp_config.json'));
     assert.ok((antigravityProject.mcpServers as Record<string, unknown>)['global-http']);
 
     await assert.rejects(
@@ -421,3 +421,29 @@ test('antigravity registration succeeds over an empty user MCP config file', { c
   }
 });
 
+
+test('antigravity workspace editor preserves native MCP policy fields', async () => {
+  const workspacePath = await fs.mkdtemp(path.join(os.tmpdir(), 'agy-workspace-mcp-'));
+  const configPath = path.join(workspacePath, '.agents', 'mcp_config.json');
+  try {
+    await fs.mkdir(path.dirname(configPath));
+    await fs.writeFile(configPath, JSON.stringify({
+      mcpServers: {
+        existing: { serverUrl: 'https://old.example.com/mcp', timeoutSeconds: 42, disabled: true },
+      },
+    }));
+    const before = await providerMcpService.listProviderMcpServers('antigravity', { workspacePath });
+    assert.equal(before.project[0]?.url, 'https://old.example.com/mcp');
+    await providerMcpService.upsertProviderMcpServer('antigravity', {
+      name: 'existing', transport: 'http', scope: 'project', workspacePath,
+      url: 'https://new.example.com/mcp',
+    });
+    const result = await readJson(configPath);
+    const existing = (result.mcpServers as Record<string, unknown>).existing;
+    assert.deepEqual(existing, {
+      serverUrl: 'https://new.example.com/mcp', timeoutSeconds: 42, disabled: true, headers: {},
+    });
+  } finally {
+    await fs.rm(workspacePath, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,220 @@
+import path from 'node:path';
+import { mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { findProviderSkillMarkdownFiles, readOptionalString, readProviderSkillMarkdownDefinitionFromContent, readProviderSkillMarkdownDefinition, AppError, } from '../../../../shared/utils.js';
+const resolveWorkspacePath = (workspacePath) => path.resolve(workspacePath ?? process.cwd());
+const stripMarkdownExtension = (value) => value.replace(/\.md$/i, '');
+const normalizeSkillDirectoryName = (value) => (value
+    .trim()
+    .replace(/[\\/]+/g, '-')
+    .replace(/[<>:"|?*\x00-\x1F]/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/^-+|-+$/g, ''));
+const resolveSkillSupportingFilePath = (skillDirectoryPath, relativePath, entryIndex) => {
+    const normalizedRelativePath = relativePath.trim().replace(/\\/g, '/');
+    const pathSegments = normalizedRelativePath.split('/');
+    if (!normalizedRelativePath
+        || path.isAbsolute(normalizedRelativePath)
+        || pathSegments.some((segment) => !segment || segment === '.' || segment === '..')
+        || normalizedRelativePath.toLowerCase() === 'skill.md') {
+        throw new AppError(`Skill entry ${entryIndex + 1} includes an invalid supporting file path "${relativePath}".`, {
+            code: 'PROVIDER_SKILL_FILE_PATH_INVALID',
+            statusCode: 400,
+        });
+    }
+    const resolvedSkillDirectoryPath = path.resolve(skillDirectoryPath);
+    const resolvedFilePath = path.resolve(resolvedSkillDirectoryPath, ...pathSegments);
+    if (!resolvedFilePath.startsWith(`${resolvedSkillDirectoryPath}${path.sep}`)) {
+        throw new AppError(`Skill entry ${entryIndex + 1} supporting files must stay inside the skill directory.`, {
+            code: 'PROVIDER_SKILL_FILE_PATH_INVALID',
+            statusCode: 400,
+        });
+    }
+    return resolvedFilePath;
+};
+/**
+ * Shared skills provider for provider-specific skill source discovery.
+ */
+export class SkillsProvider {
+    provider;
+    constructor(provider) {
+        this.provider = provider;
+    }
+    async listSkills(options) {
+        const workspacePath = resolveWorkspacePath(options?.workspacePath);
+        const sources = await this.getSkillSources(workspacePath);
+        const skills = [];
+        const seenRealSkillPaths = new Set();
+        for (const source of sources) {
+            const skillFiles = await findProviderSkillMarkdownFiles(source.rootDir, {
+                recursive: source.recursive,
+            });
+            for (const skillPath of skillFiles) {
+                try {
+                    // Engines share one skill library across tools through per-skill
+                    // symlinks (e.g. ~/.gemini/config/skills/* -> ~/.agents/skills/*),
+                    // so a provider's own root and the shared root can hold the same
+                    // physical SKILL.md. Matching on realpath keeps one entry, in each
+                    // engine's own discovery order, mirroring how the engines load the
+                    // winning copy once. An unreachable path falls back to its resolved
+                    // spelling so the definition read below still reports it.
+                    const realSkillPath = await realpath(skillPath).catch(() => path.resolve(skillPath));
+                    if (seenRealSkillPaths.has(realSkillPath)) {
+                        continue;
+                    }
+                    seenRealSkillPaths.add(realSkillPath);
+                    const definition = await readProviderSkillMarkdownDefinition(skillPath);
+                    const command = source.commandForSkill
+                        ? source.commandForSkill(definition.name)
+                        : `${source.commandPrefix ?? '/'}${definition.name}`;
+                    skills.push({
+                        provider: this.provider,
+                        name: definition.name,
+                        description: definition.description,
+                        command,
+                        scope: source.scope,
+                        sourcePath: skillPath,
+                        pluginName: source.pluginName,
+                        pluginId: source.pluginId,
+                    });
+                }
+                catch {
+                    // A malformed or unreadable skill markdown file should not hide other valid skills.
+                }
+            }
+        }
+        return skills;
+    }
+    async addSkills(input) {
+        const globalSkillSource = await this.getGlobalSkillSource();
+        if (!globalSkillSource) {
+            throw new AppError(`${this.provider} does not support managed global skills.`, {
+                code: 'PROVIDER_SKILLS_WRITE_UNSUPPORTED',
+                statusCode: 400,
+            });
+        }
+        if (!Array.isArray(input.entries) || input.entries.length === 0) {
+            throw new AppError('At least one skill entry is required.', {
+                code: 'PROVIDER_SKILLS_REQUIRED',
+                statusCode: 400,
+            });
+        }
+        const seenSkillPaths = new Set();
+        const pendingInstalls = [];
+        for (const [index, entry] of input.entries.entries()) {
+            const content = typeof entry.content === 'string' ? entry.content.trim() : '';
+            if (!content) {
+                throw new AppError(`Skill entry ${index + 1} must include markdown content.`, {
+                    code: 'PROVIDER_SKILL_CONTENT_REQUIRED',
+                    statusCode: 400,
+                });
+            }
+            const fileNameFallback = readOptionalString(entry.fileName);
+            const requestedDirectoryName = readOptionalString(entry.directoryName);
+            const fallbackSkillName = normalizeSkillDirectoryName(requestedDirectoryName
+                ?? (fileNameFallback ? stripMarkdownExtension(fileNameFallback) : `skill-${index + 1}`));
+            const definition = readProviderSkillMarkdownDefinitionFromContent(content, fallbackSkillName);
+            const resolvedDirectoryName = normalizeSkillDirectoryName(requestedDirectoryName ?? definition.name);
+            if (!resolvedDirectoryName) {
+                throw new AppError(`Skill entry ${index + 1} must include a valid skill name.`, {
+                    code: 'PROVIDER_SKILL_NAME_REQUIRED',
+                    statusCode: 400,
+                });
+            }
+            const skillDirectoryPath = path.join(globalSkillSource.rootDir, resolvedDirectoryName);
+            const skillPath = path.join(skillDirectoryPath, 'SKILL.md');
+            const normalizedSkillPath = path.resolve(skillPath);
+            if (seenSkillPaths.has(normalizedSkillPath)) {
+                throw new AppError(`Duplicate skill target "${resolvedDirectoryName}" in one request.`, {
+                    code: 'PROVIDER_SKILL_DUPLICATE_TARGET',
+                    statusCode: 400,
+                });
+            }
+            seenSkillPaths.add(normalizedSkillPath);
+            const supportingFiles = (entry.files ?? []).map((file) => ({
+                targetPath: resolveSkillSupportingFilePath(skillDirectoryPath, file.relativePath, index),
+                content: file.encoding === 'base64'
+                    ? Buffer.from(file.content, 'base64')
+                    : file.content,
+            }));
+            const seenSupportingPaths = new Set();
+            for (const file of supportingFiles) {
+                if (seenSupportingPaths.has(file.targetPath)) {
+                    throw new AppError(`Skill entry ${index + 1} includes a duplicate supporting file path.`, {
+                        code: 'PROVIDER_SKILL_DUPLICATE_FILE',
+                        statusCode: 400,
+                    });
+                }
+                seenSupportingPaths.add(file.targetPath);
+            }
+            const command = globalSkillSource.commandForSkill
+                ? globalSkillSource.commandForSkill(definition.name)
+                : `${globalSkillSource.commandPrefix ?? '/'}${definition.name}`;
+            pendingInstalls.push({
+                skillDirectoryPath,
+                skillPath,
+                content,
+                supportingFiles,
+                skill: {
+                    provider: this.provider,
+                    name: definition.name,
+                    description: definition.description,
+                    command,
+                    scope: globalSkillSource.scope,
+                    sourcePath: skillPath,
+                    pluginName: globalSkillSource.pluginName,
+                    pluginId: globalSkillSource.pluginId,
+                },
+            });
+        }
+        for (const install of pendingInstalls) {
+            // Replace the complete skill directory so removed scripts or assets do not remain stale.
+            await rm(install.skillDirectoryPath, { recursive: true, force: true });
+            await mkdir(install.skillDirectoryPath, { recursive: true });
+            await writeFile(install.skillPath, `${install.content}\n`, 'utf8');
+            for (const file of install.supportingFiles) {
+                await mkdir(path.dirname(file.targetPath), { recursive: true });
+                await writeFile(file.targetPath, file.content);
+            }
+        }
+        return pendingInstalls.map((install) => install.skill);
+    }
+    async removeSkill(input) {
+        const globalSkillSource = await this.getGlobalSkillSource();
+        if (!globalSkillSource) {
+            throw new AppError(`${this.provider} does not support managed global skills.`, {
+                code: 'PROVIDER_SKILLS_WRITE_UNSUPPORTED',
+                statusCode: 400,
+            });
+        }
+        const directoryName = normalizeSkillDirectoryName(input.directoryName);
+        if (!directoryName) {
+            throw new AppError('Skill directoryName is required.', {
+                code: 'PROVIDER_SKILL_DIRECTORY_REQUIRED',
+                statusCode: 400,
+            });
+        }
+        const skillDirectoryPath = path.join(globalSkillSource.rootDir, directoryName);
+        const resolvedRoot = path.resolve(globalSkillSource.rootDir);
+        const resolvedSkillDirectoryPath = path.resolve(skillDirectoryPath);
+        if (resolvedSkillDirectoryPath !== resolvedRoot
+            && !resolvedSkillDirectoryPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+            throw new AppError('Skill directory must stay inside the managed skill root.', {
+                code: 'PROVIDER_SKILL_DIRECTORY_INVALID',
+                statusCode: 400,
+            });
+        }
+        const removed = await stat(resolvedSkillDirectoryPath)
+            .then((stats) => stats.isDirectory())
+            .catch(() => false);
+        if (removed) {
+            await rm(resolvedSkillDirectoryPath, { recursive: true, force: true });
+        }
+        return { removed, provider: this.provider, directoryName };
+    }
+    async getGlobalSkillSource() {
+        return null;
+    }
+}
+//# sourceMappingURL=skills.provider.js.map

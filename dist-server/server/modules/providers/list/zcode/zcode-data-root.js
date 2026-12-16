@@ -1,0 +1,66 @@
+/**
+ * ZCode Data Root
+ *
+ * Single source of truth for ZCode CLI filesystem locations. The
+ * `ZCODE_STORAGE_DIR` override (used by tests and sandboxed setups) applies
+ * uniformly to every consumer, so an isolated storage dir is read, watched,
+ * and written as one coherent tree.
+ *
+ * @module zcode-data-root
+ */
+import os from 'node:os';
+import path from 'node:path';
+/**
+ * Resolves the ZCode storage directory (`~/.zcode` by default).
+ *
+ * Consumers: zcode auth (credentials), zcode models (v2 config), zcode
+ * skills (user-level skill listing), zcode sessions and session synchronizer
+ * (database path), zcode protocol client (subprocess environment).
+ */
+export function getZCodeStorageDir() {
+    const override = process.env.ZCODE_STORAGE_DIR?.trim();
+    return override || path.join(os.homedir(), '.zcode');
+}
+/**
+ * Resolves the path of ZCode's SQLite session database
+ * (`<storage>/cli/db/db.sqlite`).
+ *
+ * Consumers: zcode sessions provider (history/token reads) and zcode session
+ * synchronizer (incremental scans). Both open it strictly read-only and in
+ * short-lived connections, so the path itself is the only shared fact.
+ */
+export function getZCodeDatabasePath() {
+    return path.join(getZCodeStorageDir(), 'cli', 'db', 'db.sqlite');
+}
+/**
+ * Resolves the directory holding the sidecars of every agent one session
+ * spawned (`<storage>/cli/agents/<parentSessionId>/<agentId>/metadata.json`
+ * beside the agent's `output.txt`). The engine writes `metadata.json` at
+ * spawn (`status: running`) and rewrites it when the agent stops, with the
+ * outcome and its totals; it is the only durable record of how an agent
+ * ended, because the lifecycle events are not persisted anywhere else.
+ *
+ * Consumers: zcode sessions provider (history replay of Agent cards).
+ */
+export function getZCodeAgentSidecarDir(parentSessionId) {
+    return path.join(getZCodeStorageDir(), 'cli', 'agents', parentSessionId);
+}
+/**
+ * Returns the storage-relative directories the File Tree may open read-only
+ * for files ZCode references in chat: its persistent memories, user-level
+ * skills, and the root AGENTS.md instructions file.
+ *
+ * Consumers: the File Tree composition root (external read-only allowlist).
+ *
+ * Deliberately narrow: the storage tree also holds credentials (`v2/`),
+ * the hook/MCP configuration (`cli/config.json`) and the session database
+ * (`cli/db/`), none of which belong in the editor's reach.
+ */
+export function getZcodeExternalReadOnlyRoots() {
+    return [
+        path.join(getZCodeStorageDir(), 'cli', 'memories'),
+        path.join(getZCodeStorageDir(), 'skills'),
+        path.join(getZCodeStorageDir(), 'AGENTS.md'),
+    ];
+}
+//# sourceMappingURL=zcode-data-root.js.map

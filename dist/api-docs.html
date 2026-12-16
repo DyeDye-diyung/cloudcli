@@ -1,0 +1,1258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CloudCLI - API Documentation</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    
+    <!-- Prism.js for syntax highlighting -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism-tomorrow.min.css">
+    
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        :root {
+            --gray-50: #f9fafb;
+            --gray-100: #f3f4f6;
+            --gray-200: #e5e7eb;
+            --gray-600: #4b5563;
+            --gray-700: #374151;
+            --gray-800: #1f2937;
+            --gray-900: #111827;
+            --primary: #2563eb;
+            --primary-dark: #1d4ed8;
+            --green: #10b981;
+            --red: #ef4444;
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            line-height: 1.6;
+            color: var(--gray-900);
+            background: var(--gray-50);
+            margin: 0;
+        }
+
+        header {
+            background: white;
+            border-bottom: 1px solid var(--gray-200);
+            padding: 1.5rem 0;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+        }
+
+        .header-content {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 2rem;
+        }
+
+        .brand {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+        }
+
+        .brand-icon {
+            width: 32px;
+            height: 32px;
+            background: var(--primary);
+            border-radius: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .brand-icon svg {
+            width: 16px;
+            height: 16px;
+            stroke: white;
+        }
+
+        .brand-text h1 {
+            font-size: 1.25rem;
+            font-weight: 700;
+            color: var(--gray-900);
+        }
+
+        .brand-text .subtitle {
+            font-size: 0.875rem;
+            color: var(--gray-600);
+        }
+
+        .back-link {
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+            padding: 0.5rem 1rem;
+            background: var(--primary);
+            color: white;
+            text-decoration: none;
+            border-radius: 6px;
+            font-size: 0.875rem;
+            font-weight: 500;
+            transition: background 0.2s;
+        }
+
+        .back-link:hover {
+            background: var(--primary-dark);
+        }
+
+        .back-link svg {
+            width: 16px;
+            height: 16px;
+        }
+
+        .main-layout {
+            display: flex;
+        }
+
+        .sidebar {
+            width: 240px;
+            background: white;
+            border-right: 1px solid var(--gray-200);
+            padding: 2rem 0;
+            position: sticky;
+            top: 73px;
+            height: calc(100vh - 73px);
+            overflow-y: auto;
+            flex-shrink: 0;
+        }
+
+        .sidebar-title {
+            font-size: 0.75rem;
+            font-weight: 600;
+            text-transform: uppercase;
+            color: var(--gray-600);
+            padding: 0 1.5rem;
+            margin: 1.5rem 0 0.5rem;
+        }
+
+        .sidebar a {
+            display: block;
+            padding: 0.625rem 1.5rem;
+            color: var(--gray-700);
+            text-decoration: none;
+            font-size: 0.875rem;
+            transition: all 0.15s;
+            border-left: 3px solid transparent;
+        }
+
+        .sidebar a:hover {
+            background: var(--gray-50);
+            color: var(--primary);
+            border-left-color: var(--primary);
+        }
+
+        .content-wrapper {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            min-height: calc(100vh - 73px);
+        }
+
+        .section-row {
+            display: grid;
+            grid-template-columns: 1fr 600px;
+        }
+
+        .docs-section {
+            padding: 3rem 3rem;
+            background: white;
+            border-right: 1px solid var(--gray-200);
+        }
+
+        .examples-section {
+            padding: 3rem 2rem;
+            background: #0d1117;
+            color: #e6edf3;
+        }
+
+        .examples-section h4 {
+            color: #e6edf3;
+            font-size: 0.875rem;
+            font-weight: 600;
+            margin-bottom: 1rem;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        h2 {
+            font-size: 2rem;
+            font-weight: 700;
+            margin-bottom: 1rem;
+            color: var(--gray-900);
+        }
+
+        h3 {
+            font-size: 1.375rem;
+            font-weight: 600;
+            margin: 2.5rem 0 1rem;
+            color: var(--gray-900);
+        }
+
+        h4 {
+            font-size: 1rem;
+            font-weight: 600;
+            margin: 1.5rem 0 0.75rem;
+            color: var(--gray-700);
+        }
+
+        p {
+            margin-bottom: 1rem;
+            color: var(--gray-600);
+        }
+
+        .intro {
+            background: linear-gradient(135deg, rgba(37, 99, 235, 0.08) 0%, rgba(59, 130, 246, 0.08) 100%);
+            border: 1px solid rgba(37, 99, 235, 0.2);
+            border-radius: 8px;
+            padding: 1.5rem;
+            margin-bottom: 2rem;
+        }
+
+        .intro p {
+            color: var(--gray-700);
+            margin: 0;
+        }
+
+        .endpoint {
+            margin: 2rem 0;
+            padding: 1.5rem;
+            background: var(--gray-50);
+            border-radius: 8px;
+            border: 1px solid var(--gray-200);
+        }
+
+        .endpoint-header {
+            display: flex;
+            align-items: center;
+            gap: 1rem;
+            margin-bottom: 1rem;
+        }
+
+        .method {
+            padding: 0.375rem 0.875rem;
+            border-radius: 6px;
+            font-weight: 700;
+            font-size: 0.75rem;
+            text-transform: uppercase;
+        }
+
+        .method-post {
+            background: var(--green);
+            color: white;
+        }
+
+        .method-get {
+            background: var(--primary);
+            color: white;
+        }
+
+        .endpoint-path {
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 0.9375rem;
+            font-weight: 600;
+        }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            margin: 1rem 0;
+            font-size: 0.875rem;
+        }
+
+        th {
+            text-align: left;
+            padding: 0.875rem;
+            background: var(--gray-100);
+            border: 1px solid var(--gray-200);
+            font-weight: 600;
+            color: var(--gray-800);
+        }
+
+        td {
+            padding: 0.875rem;
+            border: 1px solid var(--gray-200);
+            color: var(--gray-700);
+        }
+
+        code {
+            background: rgba(37, 99, 235, 0.08);
+            padding: 0.1875rem 0.5rem;
+            border-radius: 4px;
+            font-family: 'Monaco', 'Menlo', monospace;
+            font-size: 0.875em;
+            color: var(--primary-dark);
+        }
+
+        .api-url {
+            color: #60a5fa;
+        }
+
+        .badge {
+            display: inline-block;
+            padding: 0.1875rem 0.625rem;
+            border-radius: 12px;
+            font-size: 0.6875rem;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+
+        .badge-required {
+            background: var(--red);
+            color: white;
+        }
+
+        .badge-optional {
+            background: var(--gray-200);
+            color: var(--gray-700);
+        }
+
+        .note {
+            padding: 1.25rem;
+            background: rgba(37, 99, 235, 0.05);
+            border-left: 4px solid var(--primary);
+            border-radius: 8px;
+            margin: 1rem 0;
+            font-size: 0.875rem;
+        }
+
+        /* Code tabs in side panel */
+        .tab-buttons {
+            display: flex;
+            gap: 0.5rem;
+            margin-bottom: 1rem;
+        }
+
+        .tab-button {
+            padding: 0.5rem 1rem;
+            background: transparent;
+            border: 1px solid #30363d;
+            cursor: pointer;
+            font-size: 0.8125rem;
+            font-weight: 500;
+            color: #7d8590;
+            border-radius: 6px;
+            transition: all 0.2s;
+        }
+
+        .tab-button:hover {
+            color: #e6edf3;
+            border-color: #58a6ff;
+        }
+
+        .tab-button.active {
+            color: #e6edf3;
+            background: #1f6feb;
+            border-color: #1f6feb;
+        }
+
+        .tab-content {
+            display: none;
+        }
+
+        .tab-content.active {
+            display: block;
+        }
+
+        pre[class*="language-"] {
+            margin: 0 0 1.5rem 0;
+            border-radius: 6px;
+            font-size: 0.8125rem;
+        }
+
+        .example-block {
+            margin-bottom: 2rem;
+        }
+
+        @media (max-width: 1400px) {
+            .section-row {
+                grid-template-columns: 1fr 500px;
+            }
+        }
+
+        @media (max-width: 1200px) {
+            .section-row {
+                grid-template-columns: 1fr;
+            }
+
+            .examples-section {
+                border-top: 1px solid #30363d;
+            }
+        }
+
+        @media (max-width: 768px) {
+            .main-layout {
+                flex-direction: column;
+            }
+            
+            .sidebar {
+                width: 100%;
+                position: relative;
+                height: auto;
+                border-right: none;
+                border-bottom: 1px solid var(--gray-200);
+            }
+            
+            .docs-section {
+                padding: 2rem 1.5rem;
+            }
+
+            .examples-section {
+                padding: 2rem 1.5rem;
+            }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <div class="header-content">
+            <div class="brand">
+                <div class="brand-icon">
+                    <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z"/>
+                    </svg>
+                </div>
+                <div class="brand-text">
+                    <h1>CloudCLI</h1>
+                    <div class="subtitle">API Documentation</div>
+                </div>
+            </div>
+            <a href="/" class="back-link">
+                <svg fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"/>
+                </svg>
+                Back to App
+            </a>
+        </div>
+    </header>
+
+    <div class="main-layout">
+        <nav class="sidebar">
+            <div class="sidebar-title">Getting Started</div>
+            <a href="#authentication">Authentication</a>
+            <a href="#credentials">GitHub Credentials</a>
+
+            <div class="sidebar-title">API Reference</div>
+            <a href="#agent">Agent</a>
+            <a href="#models">Provider Models</a>
+            <a href="#session-lifecycle">Session Lifecycle</a>
+
+            <div class="sidebar-title">Examples</div>
+            <a href="#usage-examples">Usage Patterns</a>
+        </nav>
+
+        <div class="content-wrapper">
+            <!-- Intro Section -->
+            <div class="section-row">
+                <div class="docs-section">
+                    <div class="intro">
+                        <p><strong>Programmatically trigger AI agents to work on projects, then inspect, continue or stop the resulting session.</strong> Start a long run without holding the request open, follow its events from a cursor, and read the final reply from the stored transcript. Clone GitHub repositories or use existing project paths. Perfect for CI/CD pipelines, automated code reviews, and bulk processing.</p>
+                    </div>
+
+                    <section id="authentication">
+                        <h2>Authentication</h2>
+                        <p>All API requests require authentication using an API key in the <code>X-API-Key</code> header.</p>
+
+                        <p>Generate API keys in Settings → API & Tokens.</p>
+                    </section>
+
+                    <section id="credentials">
+                        <h3>GitHub Credentials</h3>
+                        <p>For private repositories, store a GitHub token in settings or pass it with each request.</p>
+
+                        <div class="note">
+                            <strong>Note:</strong> GitHub tokens in the request override stored tokens.
+                        </div>
+                    </section>
+                </div>
+
+                <div class="examples-section">
+                    <div class="example-block">
+                        <h4>Authentication Header</h4>
+                        <pre><code class="language-http">X-API-Key: ck_your_api_key_here</code></pre>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Agent API Section -->
+            <div class="section-row">
+                <div class="docs-section">
+                    <section id="agent">
+                        <h2>Agent</h2>
+
+                        <div class="endpoint">
+                            <div class="endpoint-header">
+                                <span class="method method-post">POST</span>
+                                <span class="endpoint-path"><span class="api-url">http://localhost:3001</span>/api/agent</span>
+                            </div>
+
+                            <p>Trigger an AI agent (Claude, Cursor, Codex, or OpenCode) to work on a project.</p>
+
+                            <h4>Request Body Parameters</h4>
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Parameter</th>
+                                        <th>Type</th>
+                                        <th>Required</th>
+                                        <th>Description</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr>
+                                        <td><code>githubUrl</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Conditional</span></td>
+                                        <td>GitHub repository URL to clone. If path exists with same repo, reuses it. If path exists with different repo, returns error.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>projectPath</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Conditional</span></td>
+                                        <td>Path to existing project OR destination for cloning. If omitted with <code>githubUrl</code>, auto-generates path. If omitted with <code>sessionId</code>, uses the session's own project path. If used alone, must point to existing project directory.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>sessionId</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Continue an existing session: the <code>sessionId</code> (or <code>providerSessionId</code>) an earlier response reported. When this alone identifies the target, <code>projectPath</code> and <code>githubUrl</code> may be omitted. A session already running returns <code>409</code>; an unknown id returns <code>404</code>. Omitted: a new session is created.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>message</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-required">Required</span></td>
+                                        <td>Task for the AI agent</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>provider</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td><code>claude</code>, <code>cursor</code>, <code>codex</code>, <code>opencode</code>, <code>zcode</code>, or <code>antigravity</code> (default: <code>claude</code>)</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>stream</code></td>
+                                        <td>boolean</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Enable streaming (default: <code>true</code>)</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>wait</code></td>
+                                        <td>boolean</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Wait for the run to finish (default: <code>true</code>). <code>false</code> answers <code>202</code> immediately with the app session id and the run's <code>runId</code>; poll <code>GET /api/agent/:sessionId</code> for status, <code>GET /api/agent/runs/:runId/events</code> for progress and <code>GET /api/agent/:sessionId/result</code> for the reply. <code>stream</code> is ignored in this mode and <code>createBranch</code>/<code>createPR</code> are refused.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>clientRequestId</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Idempotency key for a new session. A retry with the same value resolves to the session the first attempt allocated; a <code>wait:false</code> retry that lands while the original run is still going also gets that run back instead of a second dispatch.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>model</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td id="model-options-cell">
+                                            Model identifier for the AI provider:<br><br>
+                                            <strong>Anthropic (claude):</strong> <code>default</code>, <code>opus</code>, <code>fable</code>, <code>sonnet</code>, <code>haiku</code> (default: <code>default</code>)<br><br>
+                                            <strong>OpenAI (codex):</strong> <code>gpt-6.2-sol</code>, <code>gpt-6.2-astra</code>, <code>gpt-6.1-sol</code>, <code>gpt-6.1-terra</code>, <code>gpt-6-astra</code> (default: <code>gpt-6.2-sol</code>)<br><br>
+                                            <strong>Cursor:</strong> <code>auto</code>, <code>composer-2.5-fast</code>, <code>composer-2.5</code>, <code>claude-opus-5</code>, <code>claude-sonnet-5</code> (default: <code>auto</code>)<br><br>
+                                            <strong>OpenCode:</strong> <code>opencode-go/beam-free</code>, <code>opencode-go/claude-haiku-5-5</code>, <code>opencode-go/qwen3.8-flash</code> (default: <code>opencode-go/beam-free</code>)<br><br>
+                                            <strong>ZCode:</strong> <code>GLM-5.3</code> (default: <code>GLM-5.3</code>)<br><br>
+                                            <strong>Antigravity:</strong> <code>gemini-4-argon</code>, <code>gemini-4-neon</code>, <code>gemini-4-hydrogen</code>, <code>claude-opus-5-5</code>, <code>claude-sonnet-5-5</code> (default: <code>gemini-4-argon</code>)
+                                        </td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>effort</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Reasoning effort for Claude, Codex, OpenCode, ZCode, and Antigravity models that expose effort metadata. Use <code>default</code> or omit it to let the provider decide.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>unattended</code></td>
+                                        <td>boolean</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Claude only (default: <code>true</code>). While <code>true</code>, a form an MCP server sends mid-call is declined at once. Pass <code>false</code> when a person will watch the run in the UI: the form then appears in any tab that opens the session and waits for an answer there.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>permissionMode</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>How the run's tool calls are approved (default: <code>bypassPermissions</code>). Claude: <code>bypassPermissions</code>, <code>default</code>, <code>acceptEdits</code>, <code>plan</code>. Codex: <code>bypassPermissions</code>, <code>acceptEdits</code> (runs sandboxed to the workspace without approval requests). OpenCode: <code>bypassPermissions</code>, <code>default</code>. Cursor: <code>bypassPermissions</code> only. Claude <code>default</code>/<code>acceptEdits</code> and OpenCode <code>default</code> show approval requests in the session's tab. <code>GET /api/agent/capabilities</code> lists what this server accepts.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>cleanup</code></td>
+                                        <td>boolean</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Auto-cleanup after completion (default: <code>true</code>). Only applies when cloning via <code>githubUrl</code>. Existing projects specified via <code>projectPath</code> are never cleaned up.</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>githubToken</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>GitHub token for private repos</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>branchName</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Custom branch name to use. If provided, <code>createBranch</code> is automatically enabled. Branch names are validated against Git naming rules. Works with <code>githubUrl</code>, <code>projectPath</code>, or <code>sessionId</code> (if the project has a GitHub remote).</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>createBranch</code></td>
+                                        <td>boolean</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Create a new branch after successful completion (default: <code>false</code>). Automatically set to <code>true</code> if <code>branchName</code> is provided. Works with <code>githubUrl</code>, <code>projectPath</code>, or <code>sessionId</code> (if the project has a GitHub remote).</td>
+                                    </tr>
+                                    <tr>
+                                        <td><code>createPR</code></td>
+                                        <td>boolean</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Create a pull request after successful completion (default: <code>false</code>). PR title and description auto-generated from commit messages. Works with <code>githubUrl</code>, <code>projectPath</code>, or <code>sessionId</code> (if the project has a GitHub remote).</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+
+                            <div class="note">
+                                <strong>Path Handling Behavior:</strong><br><br>
+                                <strong>Scenario 1:</strong> Only <code>githubUrl</code> → Clones to auto-generated temporary path<br>
+                                <strong>Scenario 2:</strong> Only <code>projectPath</code> → Uses existing project at specified path<br>
+                                <strong>Scenario 3:</strong> Both provided → Clones <code>githubUrl</code> to <code>projectPath</code><br>
+                                <strong>Scenario 4:</strong> Only <code>sessionId</code> → Continues in the session's own project path<br><br>
+                                <strong>Validation:</strong> If <code>projectPath</code> exists and contains a git repository, the remote URL is compared with <code>githubUrl</code>. If URLs match, the existing repo is reused. If URLs differ, an error is returned.
+                            </div>
+
+                            <h4>Response (Streaming)</h4>
+                            <p>Server-sent events (SSE) format with real-time updates. Content-Type: <code>text/event-stream</code></p>
+                            <p>The first events include <code>session-id</code> (the app session id to pass back as <code>sessionId</code>) and <code>status</code>. Provider events follow with their own <code>kind</code>, <code>seq</code> and <code>sessionId</code>.</p>
+
+                            <h4>Response (Non-Streaming)</h4>
+                            <p>JSON object containing session details, assistant messages only (filtered), and token usage summary. Content-Type: <code>application/json</code></p>
+                            <p>Each entry in <code>messages</code> is a normalized <code>text</code> event from the run. Providers that stream their reply as deltas (OpenCode) are assembled into one such event, so the response carries the reply either way.</p>
+
+                            <h4>Response (<code>wait: false</code>)</h4>
+                            <p>HTTP <code>202</code> with JSON. The provider keeps running after the response; the body carries the ids the follow-up reads need:</p>
+<pre><code class="language-json">{
+  "success": true,
+  "sessionId": "abc123",
+  "provider": "opencode",
+  "providerSessionId": null,
+  "projectPath": "/path/to/project",
+  "status": "running",
+  "run": {
+    "runId": "8f14e45f-ea2a-4f3b-b8d1-9b5c1c2e7a10",
+    "startedAt": "2026-11-22T12:00:00.000Z",
+    "lastSeq": 0
+  }
+}</code></pre>
+                            <p>Pass <code>run.lastSeq</code> as the initial <code>after</code> cursor of the events endpoint, and <code>sessionId</code> back as <code>sessionId</code> to continue the conversation.</p>
+
+                            <h4>Error Response</h4>
+                            <p>Returns error details with appropriate HTTP status code.</p>
+                        </div>
+                    </section>
+                </div>
+
+                <div class="examples-section">
+                    <div class="example-block">
+                        <h4>Basic Request</h4>
+                        <div class="tab-buttons">
+                            <button class="tab-button active" onclick="showTab('curl-basic')">cURL</button>
+                            <button class="tab-button" onclick="showTab('js-basic')">JavaScript</button>
+                            <button class="tab-button" onclick="showTab('python-basic')">Python</button>
+                        </div>
+
+                        <div class="tab-content active" id="curl-basic">
+<pre><code class="language-bash">curl -X POST <span class="api-url">http://localhost:3001</span>/api/agent \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ck_..." \
+  -d '{
+    "githubUrl": "https://github.com/user/repo",
+    "message": "Add error handling to main.js"
+  }'</code></pre>
+                        </div>
+
+                        <div class="tab-content" id="js-basic">
+<pre><code class="language-javascript">const response = await fetch('<span class="api-url">http://localhost:3001</span>/api/agent', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    'X-API-Key': process.env.CLAUDE_API_KEY
+  },
+  body: JSON.stringify({
+    githubUrl: 'https://github.com/user/repo',
+    message: 'Add error handling',
+    stream: false
+  })
+});
+
+const result = await response.json();</code></pre>
+                        </div>
+
+                        <div class="tab-content" id="python-basic">
+<pre><code class="language-python">import requests
+import os
+
+response = requests.post(
+    '<span class="api-url">http://localhost:3001</span>/api/agent',
+    headers={
+        'Content-Type': 'application/json',
+        'X-API-Key': os.environ['CLAUDE_API_KEY']
+    },
+    json={
+        'githubUrl': 'https://github.com/user/repo',
+        'message': 'Add error handling',
+        'stream': False
+    }
+)
+
+print(response.json())</code></pre>
+                        </div>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Streaming Response</h4>
+<pre><code class="language-javascript">data: {"type":"status","message":"Repository cloned"}
+data: {"type":"session-id","sessionId":"abc123","runId":"8f14e45f-ea2a-4f3b-b8d1-9b5c1c2e7a10","lastSeq":0}
+data: {"type":"thinking","content":"Analyzing..."}
+data: {"type":"tool_use","tool":"read_file"}
+data: {"type":"content","content":"Done!"}
+data: {"type":"done"}</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Non-Streaming Response</h4>
+<pre><code class="language-json">{
+  "success": true,
+  "sessionId": "abc123",
+  "runId": "8f14e45f-ea2a-4f3b-b8d1-9b5c1c2e7a10",
+  "providerSessionId": "ses_9f2c...",
+  "messages": [
+    {
+      "kind": "text",
+      "role": "assistant",
+      "content": "I've completed the task..."
+    }
+  ],
+  "tokens": {
+    "inputTokens": 150,
+    "outputTokens": 50,
+    "cacheReadTokens": 0,
+    "cacheCreationTokens": 0,
+    "totalTokens": 200
+  },
+  "projectPath": "/path/to/project",
+  "branch": {
+    "name": "fix-authentication-bug-abc123",
+    "url": "https://github.com/user/repo/tree/fix-authentication-bug-abc123"
+  },
+  "pullRequest": {
+    "number": 42,
+    "url": "https://github.com/user/repo/pull/42"
+  }
+}</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Error Response</h4>
+<pre><code class="language-json">{
+  "success": false,
+  "error": "Directory exists with different repo"
+}</code></pre>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Session Lifecycle Section -->
+            <div class="section-row">
+                <div class="docs-section">
+                    <section id="session-lifecycle">
+                        <h2>Session Lifecycle</h2>
+                        <p>Every response reports its app session id. Use it — or the provider-native <code>providerSessionId</code> — to inspect, continue or stop the session. A <code>wait:false</code> run also reports a <code>runId</code>, the cursor for its event page. Closing the stream does <strong>not</strong> stop the run; send an explicit abort.</p>
+
+                        <div class="endpoint">
+                            <div class="endpoint-header">
+                                <span class="method method-get">GET</span>
+                                <span class="endpoint-path"><span class="api-url">http://localhost:3001</span>/api/agent/:sessionId</span>
+                            </div>
+
+                            <p>Reports whether a turn or background work is still running.</p>
+
+                            <h4>Response</h4>
+<pre><code class="language-json">{
+  "success": true,
+  "sessionId": "abc123",
+  "provider": "claude",
+  "providerSessionId": "ses_9f2c...",
+  "projectPath": "/path/to/project",
+  "name": "Fix authentication bug",
+  "archived": false,
+  "status": "running",
+  "run": {
+    "runId": "8f14e45f-ea2a-4f3b-b8d1-9b5c1c2e7a10",
+    "startedAt": "2026-11-14T12:00:00.000Z",
+    "lastSeq": 12
+  },
+  "createdAt": "2026-11-14T11:59:00.000Z",
+  "updatedAt": "2026-11-14T12:00:10.000Z"
+}</code></pre>
+
+                            <p><code>status</code> is <code>running</code> while a turn is active, <code>background</code> while only background work remains, and <code>idle</code> otherwise. <code>run</code> is <code>null</code> unless a turn is running.</p>
+                        </div>
+
+                        <div class="endpoint">
+                            <div class="endpoint-header">
+                                <span class="method method-get">GET</span>
+                                <span class="endpoint-path"><span class="api-url">http://localhost:3001</span>/api/agent/:sessionId/result</span>
+                            </div>
+
+                            <p>The assistant reply of the last turn, read from the stored transcript. This is the read side of <code>wait:false</code>: poll the status route until <code>idle</code>, then read the reply here. Unlike the live event buffer it survives a dropped connection and a server restart.</p>
+
+                            <h4>Query Parameters</h4>
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Parameter</th>
+                                        <th>Type</th>
+                                        <th>Required</th>
+                                        <th>Description</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr>
+                                        <td><code>limit</code></td>
+                                        <td>integer</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Size of the history tail page to read (default <code>200</code>, max <code>1000</code>). The last user text in that page anchors the turn, so a continued session returns only its latest reply.</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+
+                            <h4>Response</h4>
+<pre><code class="language-json">{
+  "success": true,
+  "sessionId": "abc123",
+  "provider": "opencode",
+  "providerSessionId": "ses_9f2c...",
+  "projectPath": "/path/to/project",
+  "status": "idle",
+  "run": null,
+  "messages": [
+    {
+      "kind": "text",
+      "role": "assistant",
+      "content": "I've completed the task..."
+    }
+  ],
+  "reply": "I've completed the task...",
+  "tokens": { "inputTokens": 150, "outputTokens": 50 }
+}</code></pre>
+
+                            <p>While <code>status</code> is <code>running</code> or <code>background</code>, <code>messages</code>/<code>reply</code> may be empty or partial; treat <code>idle</code> as the final answer. Unknown session: <code>404</code>.</p>
+                        </div>
+
+                        <div class="endpoint">
+                            <div class="endpoint-header">
+                                <span class="method method-get">GET</span>
+                                <span class="endpoint-path"><span class="api-url">http://localhost:3001</span>/api/agent/runs/:runId/events</span>
+                            </div>
+
+                            <p>One run's buffered events after a cursor. Poll with <code>after</code> set to the previous response's <code>lastSeq</code> to continue a run after a dropped connection or a killed request; stop when <code>terminal</code> is <code>true</code>.</p>
+
+                            <h4>Query Parameters</h4>
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Parameter</th>
+                                        <th>Type</th>
+                                        <th>Required</th>
+                                        <th>Description</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr>
+                                        <td><code>after</code></td>
+                                        <td>integer</td>
+                                        <td><span class="badge badge-optional">Optional</span></td>
+                                        <td>Return events whose <code>seq</code> is greater than this value. Start with the run's <code>run.lastSeq</code> from the <code>wait:false</code> response so earlier turns are skipped; default <code>0</code>.</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+
+                            <h4>Response</h4>
+<pre><code class="language-json">{
+  "success": true,
+  "runId": "8f14e45f-ea2a-4f3b-b8d1-9b5c1c2e7a10",
+  "sessionId": "abc123",
+  "provider": "opencode",
+  "status": "running",
+  "terminal": false,
+  "events": [
+    { "kind": "text", "seq": 7, "content": "Analyzing the project..." }
+  ],
+  "lastSeq": 7,
+  "replayFromSeq": 1,
+  "streamEpoch": "…",
+  "stale": false
+}</code></pre>
+
+                            <p><code>stale: true</code> means the cursor predates the replay buffer (5000 events / about 5 minutes); the middle was dropped and the caller should use <code>/result</code> instead. A completed run stays readable for about 5 minutes, then this route returns <code>404</code>; the persisted <code>/result</code> is the authoritative answer.</p>
+                        </div>
+
+                        <div class="endpoint">
+                            <div class="endpoint-header">
+                                <span class="method method-post">POST</span>
+                                <span class="endpoint-path"><span class="api-url">http://localhost:3001</span>/api/agent/:sessionId/abort</span>
+                            </div>
+
+                            <p>Stops the running turn or the remaining background work, using the same path as the UI's stop button. An idle session returns <code>aborted: false</code>, so retries are safe.</p>
+
+                            <h4>Response</h4>
+<pre><code class="language-json">{
+  "success": true,
+  "sessionId": "abc123",
+  "aborted": true
+}</code></pre>
+
+                            <p>Unknown session: <code>404</code>. Provider refused to stop: <code>409</code>. The original <code>POST /api/agent</code> request then ends with <code>success: false, aborted: true</code> (or a <code>status</code> event in streaming mode).</p>
+                        </div>
+                    </section>
+                </div>
+
+                <div class="examples-section">
+                    <div class="example-block">
+                        <h4>Get Session Status</h4>
+<pre><code class="language-bash">curl <span class="api-url">http://localhost:3001</span>/api/agent/abc123 \
+  -H "X-API-Key: ck_..."</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Start Without Waiting</h4>
+<pre><code class="language-bash">curl -X POST <span class="api-url">http://localhost:3001</span>/api/agent \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ck_..." \
+  -d '{
+    "projectPath": "/path/to/project",
+    "provider": "opencode",
+    "message": "Run the long task",
+    "wait": false,
+    "clientRequestId": "long-task-1"
+  }'</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Read a Run's Events</h4>
+<pre><code class="language-bash">curl "<span class="api-url">http://localhost:3001</span>/api/agent/runs/8f14e45f-ea2a-4f3b-b8d1-9b5c1c2e7a10/events?after=0" \
+  -H "X-API-Key: ck_..."</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Read the Final Result</h4>
+<pre><code class="language-bash">curl "<span class="api-url">http://localhost:3001</span>/api/agent/abc123/result?limit=200" \
+  -H "X-API-Key: ck_..."</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Abort a Run</h4>
+<pre><code class="language-bash">curl -X POST <span class="api-url">http://localhost:3001</span>/api/agent/abc123/abort \
+  -H "X-API-Key: ck_..."</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Abort Response</h4>
+<pre><code class="language-json">{"success":true,"sessionId":"abc123","aborted":true}</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Continue a Session</h4>
+<pre><code class="language-bash">curl -X POST <span class="api-url">http://localhost:3001</span>/api/agent \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ck_..." \
+  -d '{
+    "sessionId": "abc123",
+    "message": "Now add tests",
+    "stream": false
+  }'</code></pre>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Provider Models API Section -->
+            <div class="section-row">
+                <div class="docs-section">
+                    <section id="models">
+                        <h2>Provider Models</h2>
+
+                        <div class="endpoint">
+                            <div class="endpoint-header">
+                                <span class="method method-get">GET</span>
+                                <span class="endpoint-path"><span class="api-url">http://localhost:3001</span>/api/providers/:provider/models</span>
+                            </div>
+
+                            <p>Query the supported models, catalog default, and available reasoning-effort levels for a specific AI provider (<code>claude</code>, <code>codex</code>, <code>cursor</code>, <code>opencode</code>, <code>zcode</code>, or <code>antigravity</code>).</p>
+
+                            <p>The returned <code>models.DEFAULT</code> or any model <code>value</code> in <code>models.OPTIONS</code> can be passed directly as <code>model</code> to <code>POST /api/agent</code>. The values in <code>models.EFFORT_LEVELS</code> (such as <code>low</code>, <code>medium</code>, <code>high</code>, <code>max</code>) can be passed as <code>effort</code>.</p>
+
+                            <h4>Path Parameters</h4>
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Parameter</th>
+                                        <th>Type</th>
+                                        <th>Required</th>
+                                        <th>Description</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr>
+                                        <td><code>provider</code></td>
+                                        <td>string</td>
+                                        <td><span class="badge badge-required">Required</span></td>
+                                        <td>Provider identifier: <code>claude</code>, <code>codex</code>, <code>cursor</code>, <code>opencode</code>, <code>zcode</code>, or <code>antigravity</code>.</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+
+                            <h4>Authentication</h4>
+                            <p>Supports either <code>X-API-Key: ck_...</code> header (for CI / Agent scripts) or <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+                        </div>
+                    </section>
+                </div>
+
+                <div class="examples-section">
+                    <div class="example-block">
+                        <h4>Query Provider Models</h4>
+<pre><code class="language-bash">curl "<span class="api-url">http://localhost:3001</span>/api/providers/claude/models" \
+  -H "X-API-Key: ck_..."</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Sample Response</h4>
+<pre><code class="language-json">{
+  "success": true,
+  "data": {
+    "provider": "claude",
+    "models": {
+      "OPTIONS": [
+        { "value": "default", "label": "Default (recommended)" },
+        { "value": "opus", "label": "Opus 5.5" },
+        { "value": "sonnet", "label": "Sonnet 5.5" }
+      ],
+      "DEFAULT": "default",
+      "EFFORT_LEVELS": ["low", "medium", "high", "xhigh", "max"]
+    }
+  }
+}</code></pre>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Usage Patterns Section -->
+            <div class="section-row">
+                <div class="docs-section">
+                    <section id="usage-examples">
+                        <h2>Usage Patterns</h2>
+
+                        <h3>Clone and Process Repository</h3>
+                        <p>Clone a repository to an auto-generated temporary path and process it.</p>
+
+                        <h3>Use Existing Project</h3>
+                        <p>Work with an existing project at a specific path.</p>
+
+                        <h3>Clone to Specific Path</h3>
+                        <p>Clone a repository to a custom location for later reuse.</p>
+
+                        <h3>CI/CD Integration</h3>
+                        <p>Integrate with GitHub Actions or other CI/CD pipelines.</p>
+
+                        <h3>Create Branch and Pull Request</h3>
+                        <p>Automatically create a new branch and pull request after the agent completes its work. Branch names are auto-generated from the message, and PR title/description are auto-generated from commit messages.</p>
+                    </section>
+                </div>
+
+                <div class="examples-section">
+                    <div class="example-block">
+                        <h4>Use Existing Project</h4>
+<pre><code class="language-bash">curl -X POST <span class="api-url">http://localhost:3001</span>/api/agent \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ck_..." \
+  -d '{
+    "projectPath": "/home/user/my-project",
+    "message": "Refactor database queries"
+  }'</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Clone to Custom Path</h4>
+<pre><code class="language-bash">curl -X POST <span class="api-url">http://localhost:3001</span>/api/agent \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ck_..." \
+  -d '{
+    "githubUrl": "https://github.com/user/repo",
+    "projectPath": "/tmp/my-location",
+    "message": "Review security",
+    "cleanup": false
+  }'</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>CI/CD (GitHub Actions)</h4>
+<pre><code class="language-yaml">- name: Trigger Agent
+  run: |
+    curl -X POST ${{ secrets.API_URL }}/api/agent \
+      -H "X-API-Key: ${{ secrets.API_KEY }}" \
+      -H "Content-Type: application/json" \
+      -d '{
+        "githubUrl": "${{ github.repository }}",
+        "message": "Review for security",
+        "githubToken": "${{ secrets.GITHUB_TOKEN }}"
+      }'</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Create Branch and PR</h4>
+<pre><code class="language-bash">curl -X POST <span class="api-url">http://localhost:3001</span>/api/agent \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ck_..." \
+  -d '{
+    "githubUrl": "https://github.com/user/repo",
+    "message": "Fix authentication bug",
+    "createBranch": true,
+    "createPR": true,
+    "stream": false
+  }'</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Custom Branch Name</h4>
+<pre><code class="language-bash">curl -X POST <span class="api-url">http://localhost:3001</span>/api/agent \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ck_..." \
+  -d '{
+    "githubUrl": "https://github.com/user/repo",
+    "message": "Add user authentication",
+    "branchName": "feature/user-auth",
+    "createPR": true,
+    "stream": false
+  }'</code></pre>
+                    </div>
+
+                    <div class="example-block">
+                        <h4>Branch & PR Response</h4>
+<pre><code class="language-json">{
+  "success": true,
+  "branch": {
+    "name": "feature/user-auth",
+    "url": "https://github.com/user/repo/tree/feature/user-auth"
+  },
+  "pullRequest": {
+    "number": 42,
+    "url": "https://github.com/user/repo/pull/42"
+  }
+}</code></pre>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Dynamic URL replacement
+        const apiUrl = window.location.origin;
+        document.querySelectorAll('.api-url').forEach(el => {
+            el.textContent = apiUrl;
+        });
+
+        // Populate model documentation from the live provider API
+        const PROVIDER_ORDER = [
+            { id: 'claude',      name: 'Anthropic' },
+            { id: 'codex',       name: 'OpenAI' },
+            { id: 'cursor',      name: 'Cursor' },
+            { id: 'opencode',    name: 'OpenCode' },
+            { id: 'zcode',       name: 'ZCode' },
+            { id: 'antigravity', name: 'Antigravity' },
+        ];
+
+        async function populateModels() {
+            const modelCell = document.getElementById('model-options-cell');
+            if (!modelCell) return;
+
+            const token = localStorage.getItem('auth-token');
+            const apiKey = localStorage.getItem('api-key');
+            const headers = {};
+            if (token) {
+                headers['Authorization'] = `Bearer ${token}`;
+            } else if (apiKey) {
+                headers['X-API-Key'] = apiKey;
+            }
+
+            const results = await Promise.allSettled(
+                PROVIDER_ORDER.map(({ id }) =>
+                    fetch(`/api/providers/${id}/models`, { headers }).then(r => {
+                        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                        return r.json();
+                    })
+                )
+            );
+
+            // Only overwrite static fallback content if at least one request succeeded
+            const hasSuccess = results.some(r => r.status === 'fulfilled' && r.value?.data?.models);
+            if (!hasSuccess) return;
+
+            const providerModels = results.map((result, i) => {
+                const { name } = PROVIDER_ORDER[i];
+                if (result.status === 'rejected' || !result.value?.data?.models) {
+                    return `<strong>${name}:</strong> <em>unavailable</em>`;
+                }
+                const { OPTIONS, DEFAULT, EFFORT_LEVELS } = result.value.data.models;
+                const models = OPTIONS.map(m => `<code>${m.value}</code>`).join(', ');
+                const effortInfo = Array.isArray(EFFORT_LEVELS) && EFFORT_LEVELS.length > 0
+                    ? ` (efforts: ${EFFORT_LEVELS.map(e => `<code>${e}</code>`).join(', ')})`
+                    : '';
+                return `<strong>${name}:</strong> ${models} (default: <code>${DEFAULT}</code>)${effortInfo}`;
+            }).join('<br><br>');
+
+            modelCell.innerHTML = `Model identifier for the AI provider (live catalog):<br><br>${providerModels}`;
+        }
+
+        document.addEventListener('DOMContentLoaded', populateModels);
+
+        // Tab switching
+        window.showTab = function(tabName) {
+            const parentBlock = event.target.closest('.example-block');
+            if (!parentBlock) return;
+
+            parentBlock.querySelectorAll('.tab-content').forEach(tab => {
+                tab.classList.remove('active');
+            });
+            parentBlock.querySelectorAll('.tab-button').forEach(btn => {
+                btn.classList.remove('active');
+            });
+
+            const targetTab = parentBlock.querySelector('#' + tabName);
+            if (targetTab) {
+                targetTab.classList.add('active');
+                event.target.classList.add('active');
+            }
+        };
+    </script>
+
+    <!-- Prism.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/prism.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-bash.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-javascript.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-python.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-json.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-yaml.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-http.min.js"></script>
+</body>
+</html>

@@ -1,0 +1,1022 @@
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { isValidReplaySeq, isValidStreamEpoch } from '../../../../shared/protocol/frameNarrowing.js';
+import { sessionsDb } from '../../../modules/database/index.js';
+import { MAX_CONCURRENT_SIDE_QUESTIONS_PER_SESSION, providerCapabilitiesService, providerModelsService, sessionsService, sideQuestionsService, } from '../../../modules/providers/index.js';
+import { revokeAntigravityUnrestrictedProvenance, verifyAntigravityStrictProvenance } from '../../../modules/providers/list/antigravity/antigravity-runtime.provider.js';
+import { chatRunRegistry } from '../../../modules/websocket/services/chat-run-registry.service.js';
+import { connectedClients, WS_OPEN_STATE } from '../../../modules/websocket/services/websocket-state.service.js';
+import { getGlobalImageAssetsDir, isImageAttachmentDescriptor, normalizeAttachmentDescriptors, } from '../../../shared/image-attachments.js';
+import { createNormalizedMessage, parseIncomingJsonObject, readObjectRecord, SIDE_QUESTION_ID_PATTERN } from '../../../shared/utils.js';
+import { AppError, resolveCodexExecutionPolicy } from '../../../shared/index.js';
+/**
+ * Trust boundary for client-supplied image attachments: chat.send options come
+ * straight from the browser, and the provider runtimes read the referenced
+ * files off disk (Claude base64-encodes them into the prompt). Only images
+ * that live directly inside the global upload store (`~/.cloudcli/assets`,
+ * where POST /api/assets/images puts them) are allowed through — anything
+ * else (absolute paths elsewhere, traversal, subdirectories) is dropped.
+ *
+ * Exported for tests; `assetsRootOverride` exists only for them.
+ */
+export function filterAttachmentsToUploadStore(attachments, assetsRootOverride) {
+    const assetsRoot = path.resolve(assetsRootOverride ?? getGlobalImageAssetsDir());
+    return normalizeAttachmentDescriptors(attachments).filter((descriptor) => {
+        // Relative paths are anchored in the store; absolute ones must already be in it.
+        const resolved = path.resolve(assetsRoot, descriptor.path);
+        const relative = path.relative(assetsRoot, resolved);
+        const isDirectChild = relative.length > 0 &&
+            !relative.startsWith('..') &&
+            !path.isAbsolute(relative) &&
+            !relative.includes(path.sep) &&
+            !relative.includes('/');
+        if (!isDirectChild) {
+            console.warn(`[Chat] Dropping attachment outside the upload store: ${descriptor.path}`);
+        }
+        return isDirectChild;
+    });
+}
+/** Backward-compatible image filter consumed by existing websocket tests. */
+export function filterImagesToUploadStore(images, assetsRootOverride) {
+    return filterAttachmentsToUploadStore(images, assetsRootOverride);
+}
+const CLIENT_RESERVED_RUNTIME_OPTIONS = new Set([
+    'toolOutput',
+    'onInputAccepted',
+    'onBeforeInputAccepted',
+    'taskContinuation',
+    'taskExecutionContext',
+    'taskContinuationContext',
+    'taskContinuationLifecycle',
+    'taskContinuationTarget',
+    'strictAntigravityResume',
+    'strictVerifiedUnrestricted',
+]);
+/** Removes options that only the server may use to resume or register tasks. */
+function readClientRuntimeOptions(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return {};
+    }
+    return Object.fromEntries(Object.entries(value).filter(([key]) => !CLIENT_RESERVED_RUNTIME_OPTIONS.has(key)));
+}
+/**
+ * Validates the optional client-supplied `turnBaseRowId` anchor on `chat.send`
+ * and `chat.edit-send`. `null` explicitly denotes the first turn of an empty
+ * session; invalid or oversized strings are ignored so the turn falls back to
+ * tail-append without failing the request.
+ */
+function readOptionalTurnBaseRowId(value) {
+    if (value === null) {
+        return null;
+    }
+    if (typeof value !== 'string') {
+        return undefined;
+    }
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || trimmed.length > 256) {
+        return undefined;
+    }
+    return trimmed;
+}
+/** The session title the client put in its send options, if any. */
+function readSessionSummary(options) {
+    const summary = options && typeof options === 'object' ? options.sessionSummary : undefined;
+    return typeof summary === 'string' && summary.trim() ? summary.trim() : null;
+}
+/**
+ * Extracts the authenticated request user id in the formats currently produced
+ * by platform and OSS auth code paths.
+ */
+function readRequestUserId(request) {
+    const user = request?.user;
+    if (!user) {
+        return null;
+    }
+    if (typeof user.id === 'string' || typeof user.id === 'number') {
+        return user.id;
+    }
+    if (typeof user.userId === 'string' || typeof user.userId === 'number') {
+        return user.userId;
+    }
+    return null;
+}
+function readTaskOwnerId(userId) {
+    const parsed = typeof userId === 'number' ? userId : Number(userId);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+// The id a steered message is tracked by becomes its transcript uuid, so it has
+// to be one.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/**
+ * The attachments a steer names, from any of the option keys clients use,
+ * narrowed to files in the upload store and with duplicates dropped.
+ */
+function readVerifiedAttachments(clientOptions) {
+    const candidates = [
+        ...normalizeAttachmentDescriptors(clientOptions.images),
+        ...normalizeAttachmentDescriptors(clientOptions.files),
+        ...normalizeAttachmentDescriptors(clientOptions.attachments),
+    ];
+    const verified = filterAttachmentsToUploadStore(candidates);
+    return verified.filter((descriptor, index, all) => all.findIndex((candidate) => candidate.path === descriptor.path) === index);
+}
+/**
+ * Handles `chat.steer`: delivers a message into the session's running turn
+ * instead of starting a new one. The model reads it at its next tool-call
+ * boundary and carries on; the provider echoes it on the run's stream at that
+ * moment, which is how every attached tab learns it was read. The sender gets
+ * `chat_steer_accepted` once the provider has taken it.
+ *
+ * Refused with `STEER_UNAVAILABLE` (naming the `messageId`) when no turn can
+ * take it: the run has ended, its turn has already been reported complete, or
+ * the provider cannot write into a running turn. The client then sends the
+ * message the ordinary way, so nothing typed is lost to the race.
+ */
+async function handleChatSteer(ws, data, dependencies) {
+    const resolved = resolveSendTarget(ws, data, dependencies, 'chat.steer');
+    if (!resolved) {
+        return;
+    }
+    const { sessionId, provider } = resolved;
+    const requestedId = typeof data.messageId === 'string' ? data.messageId.trim() : '';
+    const messageId = UUID_PATTERN.test(requestedId) ? requestedId : randomUUID();
+    const content = typeof data.content === 'string' ? data.content : '';
+    const clientOptions = (data.options ?? {});
+    const attachments = readVerifiedAttachments(clientOptions);
+    if (!content.trim() && attachments.length === 0) {
+        sendProtocolError(ws, 'MESSAGE_REQUIRED', 'chat.steer requires a message.', sessionId, { messageId });
+        return;
+    }
+    const run = chatRunRegistry.getRun(sessionId);
+    const steered = run?.status === 'running'
+        ? await dependencies.runtime.steer(provider, sessionId, content, {
+            images: attachments.filter(isImageAttachmentDescriptor),
+            files: attachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
+            messageId,
+        })
+        : false;
+    if (!steered) {
+        sendProtocolError(ws, 'STEER_UNAVAILABLE', `Session "${sessionId}" has no running turn to send the message into.`, sessionId, { messageId });
+        return;
+    }
+    // Tells the sender the message is on its way into the turn. From here it is
+    // the run's: the echo when Claude reads it, or the run ending without it.
+    sendJson(ws, {
+        kind: 'chat_steer_accepted',
+        sessionId,
+        messageId,
+        timestamp: new Date().toISOString(),
+    });
+}
+/**
+ * Reports a `chat.side_question` refusal to the asking socket only, in the
+ * same `kind` other side-question events use, so the client does not need a
+ * second error shape for "this side question never started".
+ *
+ * `sideQuestion` carries the existing row on a duplicate id, so the asker
+ * upserts its real state instead of marking a good answer failed.
+ */
+function sendSideQuestionError(ws, sessionId, sideQuestionId, error, sideQuestion) {
+    const event = {
+        kind: 'side_question',
+        sessionId,
+        sideQuestionId,
+        phase: 'error',
+        error,
+        sideQuestion,
+        timestamp: new Date().toISOString(),
+    };
+    sendJson(ws, event);
+}
+/**
+ * A side question's whole text sits in a service-memory row for as long as
+ * the session lives, and every character of it broadcasts to every connected
+ * tab on `started`. No model takes an input anywhere near this large either,
+ * so refusing past it costs nothing a real question would ever hit.
+ */
+const MAX_SIDE_QUESTION_LENGTH = 100_000;
+/**
+ * Handles `chat.side_question`: asks a question on the side while a turn
+ * runs, or while only background work runs. Unlike `chat.send`, it never
+ * calls `chatRunRegistry.startRun`, so it never competes with (or waits
+ * behind) the session's main turn.
+ *
+ * The provider-native session id and project path come from the session row,
+ * never from the client; only the question, its id and the model come from
+ * the frame.
+ */
+function handleChatSideQuestion(ws, data, dependencies) {
+    const sideQuestionId = typeof data.sideQuestionId === 'string' ? data.sideQuestionId : '';
+    const idLooksValid = SIDE_QUESTION_ID_PATTERN.test(sideQuestionId);
+    const rawSessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+    const resolved = resolveSendTarget(ws, data, dependencies, 'chat.side_question');
+    if (!resolved) {
+        // resolveSendTarget already sent its own protocol_error; a valid-looking
+        // id additionally gets the side-question-shaped refusal the client reads
+        // to clear a pending pair it drew optimistically.
+        if (idLooksValid) {
+            sendSideQuestionError(ws, rawSessionId, sideQuestionId, 'chat.side_question could not be started for that session.');
+        }
+        return;
+    }
+    const { sessionId, session, provider } = resolved;
+    if (!idLooksValid) {
+        sendSideQuestionError(ws, sessionId, sideQuestionId, 'sideQuestionId must be 1 to 100 characters of [A-Za-z0-9_-].');
+        return;
+    }
+    if (!providerCapabilitiesService.getProviderCapabilities(provider).supportsSideQuestions) {
+        sendSideQuestionError(ws, sessionId, sideQuestionId, `Provider "${provider}" has no side questions.`);
+        return;
+    }
+    const question = typeof data.question === 'string' ? data.question.trim() : '';
+    if (!question) {
+        sendSideQuestionError(ws, sessionId, sideQuestionId, 'chat.side_question requires a non-empty question.');
+        return;
+    }
+    if (question.length > MAX_SIDE_QUESTION_LENGTH) {
+        sendSideQuestionError(ws, sessionId, sideQuestionId, `chat.side_question question must be at most ${MAX_SIDE_QUESTION_LENGTH} characters.`);
+        return;
+    }
+    // Looked up across every session, not just this one, so a duplicate from
+    // another session is refused instead of leaking into it. The existing
+    // question is only attached to the refusal when it belongs to the asker's
+    // own session — never leak another session's question to this one.
+    const existing = sideQuestionsService.getById(sideQuestionId);
+    if (existing) {
+        sendSideQuestionError(ws, sessionId, sideQuestionId, 'A side question with that id already exists.', existing.sessionId === sessionId ? existing : undefined);
+        return;
+    }
+    // Checked here, not inside `ask`, so the refusal stays asker-only like
+    // every other pre-start refusal above — `ask`'s own notify broadcasts to
+    // every tab, which is right once a question has actually started, not for
+    // one that never will. A slot frees as soon as `ask` settles or `dismiss`
+    // removes a running question (both delete from the service's `controllers`
+    // that `countRunning` reads).
+    if (sideQuestionsService.countRunning(sessionId) >= MAX_CONCURRENT_SIDE_QUESTIONS_PER_SESSION) {
+        sendSideQuestionError(ws, sessionId, sideQuestionId, `No more than ${MAX_CONCURRENT_SIDE_QUESTIONS_PER_SESSION} side questions can run at once in a session.`);
+        return;
+    }
+    const options = (data.options ?? {});
+    const model = typeof options.model === 'string' && options.model.trim() ? options.model.trim() : null;
+    // Not awaited: the frame is accepted as soon as the question is admitted,
+    // and the answer streams in through started/delta/done/error broadcasts.
+    // `ask` resolves on every runtime/provider failure (an `error` outcome),
+    // but a DB error inside it (create/appendAnswer/finish/getById) still
+    // rejects the promise; without this `.catch` that is an unhandled
+    // rejection, and Node 26 exits the whole process on one of those — every
+    // session on the server would go down for one bad `chat.side_question` frame.
+    sideQuestionsService
+        .ask({
+        sessionId,
+        provider,
+        providerSessionId: session.provider_session_id,
+        projectPath: session.project_path,
+        sideQuestionId,
+        question,
+        model,
+    }, dependencies.runtime)
+        .catch((error) => {
+        console.error('[Chat] side question "ask" rejected unexpectedly', { sessionId, sideQuestionId, error });
+        sendSideQuestionError(ws, sessionId, sideQuestionId, 'chat.side_question failed unexpectedly.');
+    });
+}
+function sendJson(ws, payload) {
+    if (ws.readyState === WS_OPEN_STATE) {
+        ws.send(JSON.stringify(payload));
+    }
+}
+/**
+ * Reports a protocol-level failure to the requesting client.
+ *
+ * Protocol errors deliberately use their own `kind` (instead of the provider
+ * `error` message kind) so the frontend can distinguish "your request was
+ * invalid" from "the model run produced an error" without inspecting text.
+ */
+function sendProtocolError(ws, code, error, sessionId, details) {
+    sendJson(ws, {
+        kind: 'protocol_error',
+        code,
+        error,
+        sessionId: sessionId ?? null,
+        ...(details ?? {}),
+        timestamp: new Date().toISOString(),
+    });
+}
+function readRequiredSessionId(data) {
+    const sessionId = typeof data.sessionId === 'string' ? data.sessionId.trim() : '';
+    return sessionId.length > 0 ? sessionId : null;
+}
+/**
+ * Reports a runtime crash to the chat stream when the runtime itself never
+ * emitted an error message.
+ *
+ * Without this, a runtime that throws before producing events leaves the UI
+ * with nothing but the synthetic terminal `complete` and the failure stays
+ * invisible. Runtimes that already reported an error (buffered in the run's
+ * event log) are not duplicated.
+ *
+ * Consumers: `handleChatSend`'s runtime rejection path and
+ * `server/modules/websocket/tests/chat-websocket.service.test.ts` (verifies
+ * the dedup contract without a full websocket harness).
+ */
+export function emitRuntimeFailureFallback(run, input) {
+    if (run.events.some((event) => event.kind === 'error')) {
+        return;
+    }
+    run.writer.send(createNormalizedMessage({
+        sessionId: input.sessionId,
+        provider: input.provider,
+        kind: 'error',
+        isError: true,
+        // `content` is what the chat UI renders; `text` keeps parity with
+        // provider-level error messages.
+        content: input.message,
+        text: input.message,
+    }));
+}
+/**
+ * Handles `chat.send`: resolves the session row (provider, project path, and
+ * provider-native id all come from the database — never from the client),
+ * registers the run, and dispatches to the provider runtime.
+ */
+async function handleChatSend(ws, userId, data, dependencies) {
+    const resolved = resolveSendTarget(ws, data, dependencies, 'chat.send');
+    if (!resolved) {
+        return;
+    }
+    if (!Object.hasOwn(data, 'strictAntigravityResume')) {
+        await dispatchRun(ws, userId, resolved.sessionId, resolved.session, data, dependencies);
+        return;
+    }
+    const { sessionId, session, provider } = resolved;
+    const strict = readObjectRecord(data.strictAntigravityResume);
+    const options = readObjectRecord(data.options) ?? {};
+    if (provider !== 'antigravity' || process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX !== '1') {
+        sendProtocolError(ws, 'STRICT_RESUME_UNAVAILABLE', 'Strict Antigravity resume is unavailable.', sessionId);
+        return;
+    }
+    const allowedPermissionModes = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
+    const requestedPermissionMode = options.permissionMode;
+    if (!strict || typeof strict.requestId !== 'string' || !/^[0-9a-f]{32}$/.test(strict.requestId)
+        || typeof strict.nativeId !== 'string' || !UUID_PATTERN.test(strict.nativeId)
+        || strict.nativeId !== session.provider_session_id || strict.projectPath !== session.project_path
+        || typeof strict.projectPath !== 'string' || !path.isAbsolute(strict.projectPath)
+        || !Number.isSafeInteger(strict.nativeStep) || strict.nativeStep < 0
+        || typeof options.model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(options.model)
+        || !['low', 'medium', 'high', 'xhigh', 'max'].includes(options.effort)
+        || strict.nativeModel !== options.model + '-' + options.effort
+        || !allowedPermissionModes.includes(requestedPermissionMode)
+        || (strict.permissionMode !== undefined && strict.permissionMode !== requestedPermissionMode)
+        || (requestedPermissionMode === 'bypassPermissions' && strict.permissionMode !== 'bypassPermissions')
+        || options.model !== session.model || options.effort !== session.effort
+        || requestedPermissionMode !== session.permission_mode || session.isArchived
+        || !verifyAntigravityStrictProvenance(sessionId, strict, requestedPermissionMode)
+        || typeof data.content !== 'string' || !data.content.endsWith('[CloudCLIAutoResume:' + strict.requestId + ']')
+        || dependencies.runtime.isBackgroundWorkPending(sessionId)) {
+        sendProtocolError(ws, 'STRICT_RESUME_TARGET_CHANGED', 'Strict Antigravity resume target changed.', sessionId);
+        return;
+    }
+    const exactOptions = { model: options.model, effort: options.effort, permissionMode: options.permissionMode };
+    await dispatchRun(ws, userId, sessionId, session, { ...data, options: exactOptions }, dependencies,
+        { strictAntigravityResume: strict }, (run) => {
+            sendJson(ws, { kind: 'strict_resume_accepted', sessionId, runId: run.runId,
+                nativeId: strict.nativeId, requestId: strict.requestId });
+        });
+}
+/**
+ * Shared front half of `chat.send` and `chat.edit-send`: the session row and
+ * provider come from the database, never from the client.
+ */
+function resolveSendTarget(ws, data, dependencies, frameName) {
+    const sessionId = readRequiredSessionId(data);
+    if (!sessionId) {
+        sendProtocolError(ws, 'SESSION_ID_REQUIRED', `${frameName} requires a sessionId.`);
+        return null;
+    }
+    const session = sessionsDb.getSessionById(sessionId);
+    if (!session) {
+        sendProtocolError(ws, 'SESSION_NOT_FOUND', `Session "${sessionId}" was not found. Create it via POST /api/providers/sessions first.`, sessionId);
+        return null;
+    }
+    const provider = session.provider;
+    if (!dependencies.runtime.hasRuntime(provider)) {
+        sendProtocolError(ws, 'UNSUPPORTED_PROVIDER', `Provider "${provider}" is not available.`, sessionId);
+        return null;
+    }
+    return { sessionId, session, provider };
+}
+/**
+ * Registers the run and hands the turn to the provider runtime.
+ *
+ * `extraRuntimeOptions` is how an edited message asks the provider to resume
+ * partway instead of continuing from the tip; a normal send passes nothing.
+ */
+async function dispatchRun(ws, userId, sessionId, session, data, dependencies, extraRuntimeOptions = {}, beforeRun) {
+    const provider = session.provider;
+    const baseRowId = readOptionalTurnBaseRowId(data.turnBaseRowId);
+    const run = chatRunRegistry.startRun({
+        appSessionId: sessionId,
+        provider,
+        providerSessionId: session.provider_session_id,
+        connection: ws,
+        userId,
+        // The composer sends the title it shows; a stored name is the fallback.
+        sessionName: readSessionSummary(data.options) ?? session.custom_name,
+        ...(baseRowId !== undefined ? { baseRowId } : {}),
+    });
+    if (!run) {
+        if (ws) {
+            sendProtocolError(ws, 'RUN_IN_PROGRESS', `Session "${sessionId}" already has a run in progress.`, sessionId);
+        }
+        return { started: false, busy: true, error: 'A run is already in progress for this session.' };
+    }
+    sessionsDb.touchSession(sessionId);
+    const clientOptions = readClientRuntimeOptions(data.options);
+    const command = typeof data.content === 'string' ? data.content : '';
+    // Record what this turn runs with so reopening the session later restores the
+    // same model and reasoning effort, and so the resume path has a
+    // session-scoped model answer to use. The permission mode joins them
+    // (ported from upstream v1.37.11 #1850 server half): reopening the session
+    // restores the mode the conversation actually ran with.
+    if (typeof clientOptions.model === 'string' && clientOptions.model.trim()) {
+        providerModelsService.setSessionModel(provider, sessionId, clientOptions.model);
+    }
+    if (typeof clientOptions.effort === 'string' && clientOptions.effort.trim()) {
+        providerModelsService.setSessionEffort(provider, sessionId, clientOptions.effort);
+    }
+    const rawPermissionMode = typeof clientOptions.permissionMode === 'string' && clientOptions.permissionMode.trim()
+        ? clientOptions.permissionMode.trim()
+        : null;
+    if (rawPermissionMode) {
+        sessionsDb.setSessionPermissionMode(sessionId, rawPermissionMode);
+    }
+    if (provider === 'antigravity' && !extraRuntimeOptions.strictAntigravityResume && (rawPermissionMode ?? 'default') !== 'bypassPermissions') {
+        revokeAntigravityUnrestrictedProvenance(sessionId);
+    }
+    const attachmentCandidates = [
+        ...normalizeAttachmentDescriptors(clientOptions.images),
+        ...normalizeAttachmentDescriptors(clientOptions.files),
+        ...normalizeAttachmentDescriptors(clientOptions.attachments),
+    ];
+    const verifiedAttachments = filterAttachmentsToUploadStore(attachmentCandidates);
+    const uniqueAttachments = verifiedAttachments.filter((descriptor, index, all) => all.findIndex((candidate) => candidate.path === descriptor.path) === index);
+    // The provider runtimes receive the stable app session id. When their
+    // CLI/SDK needs the provider-native id for resume, they resolve it from the
+    // session row themselves (sessionsService.resolveProviderSessionId).
+    // Brand-new sessions have no provider id yet, so the runtime starts fresh
+    // and announces one, which the gateway writer captures and maps back to the
+    // app session id.
+    const runtimeOptions = {
+        ...clientOptions,
+        ...extraRuntimeOptions,
+        // Attachments are re-validated server-side: only direct children of the
+        // global upload store may reach provider runtimes or their file tools.
+        attachments: uniqueAttachments,
+        images: uniqueAttachments.filter(isImageAttachmentDescriptor),
+        files: uniqueAttachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
+        sessionId,
+        cwd: clientOptions.cwd ?? session.project_path ?? undefined,
+        projectPath: session.project_path ?? clientOptions.projectPath,
+        // The conversation's later turns come through here too, so a runtime may
+        // keep its engine process alive for them (Claude's idle residency).
+        residentBetweenTurns: true,
+    };
+    const onInputAccepted = extraRuntimeOptions.onInputAccepted;
+    let inputAccepted = typeof onInputAccepted !== 'function';
+    if (typeof onInputAccepted === 'function') {
+        runtimeOptions.onInputAccepted = () => {
+            if (inputAccepted)
+                return;
+            inputAccepted = true;
+            onInputAccepted();
+        };
+    }
+    let deferred = false;
+    let failure = null;
+    let runtimeOutcome;
+    let taskRunToken = null;
+    let revokeTaskCapability = null;
+    try {
+        // Runs only now that the session is reserved, because an edit rewinds the
+        // conversation here and a rewind for a run that was never admitted cannot
+        // be taken back. Inside the try so a rewind that throws still releases the
+        // run instead of leaving the session processing forever.
+        await beforeRun?.(run);
+        if (provider === 'codex') {
+            const taskContinuationModule = await import('../../../modules/task-continuations/index.js');
+            if (taskContinuationModule.areTaskContinuationsEnabled()) {
+                const ownerId = readTaskOwnerId(userId);
+                if (ownerId !== null) {
+                    const permissionMode = typeof runtimeOptions.permissionMode === 'string'
+                        ? runtimeOptions.permissionMode
+                        : 'default';
+                    const executionPolicy = resolveCodexExecutionPolicy(permissionMode);
+                    const capability = taskContinuationModule.createTaskRunCapability({
+                        userId: ownerId,
+                        sessionId,
+                        runId: randomUUID(),
+                        providerThreadId: session.provider_session_id,
+                        sessionProjectPath: path.resolve(session.project_path || runtimeOptions.cwd || process.cwd()),
+                        cwd: path.resolve(typeof runtimeOptions.cwd === 'string' ? runtimeOptions.cwd : process.cwd()),
+                        sandboxPolicy: executionPolicy.sandboxPolicy,
+                        approvalPolicy: executionPolicy.approvalPolicy,
+                    });
+                    taskRunToken = capability.token;
+                    revokeTaskCapability = taskContinuationModule.revokeTaskRunCapability;
+                    runtimeOptions.taskExecutionContext = { token: taskRunToken };
+                    const trustedLifecycle = readObjectRecord(runtimeOptions.taskContinuationLifecycle);
+                    const onEngineTurnStarted = typeof trustedLifecycle?.onEngineTurnStarted === 'function'
+                        ? trustedLifecycle.onEngineTurnStarted
+                        : undefined;
+                    runtimeOptions.taskContinuationLifecycle = {
+                        onNativeThreadResolved: (providerThreadId) => taskContinuationModule.setTaskRunProviderThreadId(taskRunToken, providerThreadId),
+                        ...(onEngineTurnStarted ? { onEngineTurnStarted } : {}),
+                    };
+                }
+            }
+        }
+        runtimeOutcome = await dependencies.runtime.run(provider, command, runtimeOptions, run.writer);
+    }
+    catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
+        const engineDeferred = error instanceof AppError && error.code === 'PROVIDER_INPUT_DEFERRED';
+        // Only a dispatch with an input-acceptance callback (queued, scheduled)
+        // can be put back for a retry; for those the deferral is expected and
+        // silent so the owner can retry it.
+        deferred = !inputAccepted && engineDeferred;
+        // A queued or detached dispatch owns its own retry path, so a deferral
+        // there is expected and silent. A frame from the composer has nobody to
+        // retry it: the client already echoed the message and the user is waiting.
+        const interactive = data.type === 'chat.send' || data.type === 'chat.edit-send';
+        if (engineDeferred && interactive) {
+            // The runtime refuses a send that needs a fresh process while background
+            // work still runs. Say what blocked it instead of surfacing the engine's
+            // handover wording.
+            console.warn(`[Chat] Deferred interactive input for session ${sessionId}`, { type: data.type });
+            emitRuntimeFailureFallback(run, {
+                provider,
+                sessionId,
+                message: data.type === 'chat.edit-send'
+                    ? 'This message could not be edited while background work is still running. Wait for it to finish, or stop the background task, then try again.'
+                    : 'The engine could not take this message while background work is still running. Wait for it to finish, or stop the background task, then try again.',
+            });
+        }
+        else if (!deferred) {
+            console.error(`[Chat] Provider runtime "${provider}" failed`, { sessionId, error: failure });
+            emitRuntimeFailureFallback(run, { provider, sessionId, message: failure });
+        }
+    }
+    finally {
+        if (taskRunToken && revokeTaskCapability) {
+            revokeTaskCapability(taskRunToken);
+        }
+        // Safety net: a runtime that crashed (or resolved) without emitting its
+        // terminal `complete` would otherwise leave the session stuck in
+        // "processing" forever on every connected client. Scoped to THIS run —
+        // a queued message can start the session's next run before this promise
+        // settles, and the session-keyed completeRun would kill that new run.
+        chatRunRegistry.completeRunIfCurrent(run, deferred ? { exitCode: 0, reason: 'engine_completed' } : { exitCode: 1, reason: 'dispatch_failed' });
+        sessionsDb.touchSession(sessionId);
+    }
+    if (!inputAccepted) {
+        return { started: false, ...(deferred ? { busy: true } : {}), error: failure ?? 'The engine did not accept the input.' };
+    }
+    const outcome = readObjectRecord(runtimeOutcome);
+    const terminalStatus = outcome?.terminalStatus;
+    if (extraRuntimeOptions.taskContinuation && outcome?.busy === true && !outcome.engineTurnId) {
+        return { started: false, busy: true, error: 'The engine is busy; the tool result has not been submitted.' };
+    }
+    return {
+        started: true,
+        error: failure,
+        ...(typeof outcome?.engineTurnId === 'string' ? { engineTurnId: outcome.engineTurnId } : {}),
+        ...(terminalStatus === 'completed' || terminalStatus === 'failed'
+            || terminalStatus === 'interrupted' || terminalStatus === 'unknown'
+            ? { terminalStatus }
+            : {}),
+    };
+}
+/**
+ * Handles `chat.edit-send`: replaces an already-sent message and everything
+ * after it with a new turn.
+ *
+ * Nothing is deleted. The provider resumes the conversation partway and
+ * appends the replacement, so the abandoned attempt stays in the transcript
+ * file and is simply no longer part of the live conversation — the same shape
+ * Claude Code's rewind and Codex's fork-with-cut-point produce.
+ */
+async function handleChatEditSend(ws, userId, data, dependencies) {
+    const resolved = resolveSendTarget(ws, data, dependencies, 'chat.edit-send');
+    if (!resolved) {
+        return;
+    }
+    const { sessionId, session, provider } = resolved;
+    const anchorId = typeof data.anchorId === 'string' ? data.anchorId.trim() : '';
+    if (!anchorId) {
+        sendProtocolError(ws, 'ANCHOR_REQUIRED', 'chat.edit-send requires the anchorId of the message being replaced.', sessionId);
+        return;
+    }
+    let resumeThroughId;
+    try {
+        const anchor = await sessionsService.resolveEditAnchor(sessionId, anchorId);
+        if (!anchor) {
+            sendProtocolError(ws, 'EDIT_NOT_SUPPORTED', `Provider "${provider}" cannot replace an already-sent message.`, sessionId);
+            return;
+        }
+        if (!anchor.found) {
+            sendProtocolError(ws, 'ANCHOR_NOT_FOUND', 'That message is no longer in the transcript.', sessionId);
+            return;
+        }
+        resumeThroughId = anchor.resumeThroughId;
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        sendProtocolError(ws, 'ANCHOR_LOOKUP_FAILED', `Could not read the transcript: ${message}`, sessionId);
+        return;
+    }
+    // Providers split here on what their runtime can do. Claude resumes its
+    // transcript partway, so the anchor rides along as a run option. Codex
+    // cannot — a thread only grows — so the conversation is rewound on disk and
+    // the run that follows is an ordinary resume of whatever the session then
+    // points at. Which of the two applies is decided here; the rewind itself
+    // waits until the run has actually been admitted.
+    const rewinds = sessionsService.providerRewindsForEdit(sessionId);
+    await dispatchRun(ws, userId, sessionId, session, data, dependencies, 
+    // `null` is meaningful: the edited turn was the first prompt, so the
+    // conversation starts over instead of resuming.
+    rewinds
+        ? {}
+        : { resumeAnchorId: resumeThroughId ?? undefined, resumeFromScratch: resumeThroughId === null }, async (run) => {
+        // Emitted through the run's writer so it is sequenced and replayed like
+        // any other event — a second tab watching this session has to truncate
+        // too.
+        //
+        // Before the rewind, not after it. A rewind that has to branch spawns a
+        // process and waits on a JSON-RPC round trip, and holding the frame
+        // until that came back left the message the user had just edited away
+        // sitting on screen for about a second — the very flicker this feature
+        // exists to avoid. Announcing first is safe because a rewind that fails
+        // still ends the run, and the terminal `complete` makes every client
+        // re-read the transcript, which puts back anything that turned out not
+        // to have been replaced after all.
+        run.writer.send({
+            kind: 'history_truncated',
+            provider,
+            sessionId,
+            anchorId,
+        });
+        if (rewinds) {
+            try {
+                await sessionsService.rewindSessionForEdit(sessionId, resumeThroughId);
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                sendProtocolError(ws, 'EDIT_REWIND_FAILED', `Could not rewind the conversation: ${message}`, sessionId);
+                // Ends the run before the provider is asked to continue a
+                // conversation that was not rewound after all.
+                throw error;
+            }
+        }
+    });
+}
+/**
+ * Handles `chat.abort`: cancels a foreground run or a held background reply.
+ * Only foreground runs need a terminal `complete`; held runtimes clear their
+ * background state through the existing status stream on release.
+ */
+async function handleChatAbort(ws, data, dependencies) {
+    const sessionId = readRequiredSessionId(data);
+    if (!sessionId) {
+        sendProtocolError(ws, 'SESSION_ID_REQUIRED', 'chat.abort requires a sessionId.');
+        return;
+    }
+    const run = chatRunRegistry.getRun(sessionId);
+    if (!run || run.status !== 'running') {
+        // A turn's complete does not end the held process that relays background
+        // results. There is no task id during that reply, so stop the runtime.
+        const session = sessionsDb.getSessionById(sessionId);
+        if (session && dependencies.runtime.hasBackgroundWork(sessionId)) {
+            const success = await dependencies.runtime.abort(session.provider, sessionId);
+            if (!success) {
+                sendProtocolError(ws, 'ABORT_FAILED', `Could not stop background work for session "${sessionId}".`, sessionId);
+            }
+            return;
+        }
+        sendProtocolError(ws, 'NO_ACTIVE_RUN', `Session "${sessionId}" has no active run.`, sessionId);
+        return;
+    }
+    console.log(`[ChatWebSocket] chat.abort received for session ${sessionId} (${run.provider}), `
+        + `run started ${Date.now() - run.startedAt}ms ago`);
+    const success = await dependencies.runtime.abort(run.provider, sessionId);
+    if (!success) {
+        sendProtocolError(ws, 'ABORT_FAILED', `Could not stop the active run for session "${sessionId}".`, sessionId);
+        return;
+    }
+    chatRunRegistry.completeRunIfCurrent(run, {
+        exitCode: 0,
+        aborted: true,
+        reason: 'client_abort',
+    });
+}
+/**
+ * Handles `chat.stop-task`: stops one background task of a session — an
+ * agent, a workflow or a backgrounded command that is still going after its
+ * turn ended. Unlike `chat.abort` there is no run to consult: the task lives
+ * in the provider's held process, which is the only thing that can stop it.
+ * The provider then reports the task as stopped on the session's stream, so
+ * nothing is echoed back here on success.
+ */
+async function handleChatStopTask(ws, data, dependencies) {
+    const sessionId = readRequiredSessionId(data);
+    if (!sessionId) {
+        sendProtocolError(ws, 'SESSION_ID_REQUIRED', 'chat.stop-task requires a sessionId.');
+        return;
+    }
+    const taskId = typeof data.taskId === 'string' ? data.taskId.trim() : '';
+    if (!taskId) {
+        sendProtocolError(ws, 'TASK_ID_REQUIRED', 'chat.stop-task requires a taskId.', sessionId);
+        return;
+    }
+    const session = sessionsDb.getSessionById(sessionId);
+    if (!session) {
+        sendProtocolError(ws, 'SESSION_NOT_FOUND', `Session "${sessionId}" was not found.`, sessionId);
+        return;
+    }
+    const stopped = await dependencies.runtime.stopBackgroundTask(session.provider, sessionId, taskId);
+    if (!stopped) {
+        sendProtocolError(ws, 'NO_SUCH_TASK', `Session "${sessionId}" has no running background task "${taskId}".`, sessionId);
+    }
+}
+/** Whether the session's provider holds a new message back while background work runs; true when unknown. */
+function readBackgroundWorkQueuesInput(sessionId, dependencies) {
+    const provider = sessionsDb.getSessionById(sessionId)?.provider;
+    if (!provider || !dependencies.runtime.backgroundWorkQueuesInput) {
+        return true;
+    }
+    return dependencies.runtime.backgroundWorkQueuesInput(provider, sessionId);
+}
+/**
+ * Handles `chat.subscribe`: for each requested session, reports whether a run
+ * is processing, re-attaches the live stream to this socket, replays missed
+ * events (seq > lastSeq), and includes pending permission requests.
+ *
+ * This single message replaces the old `check-session-status`,
+ * `get-pending-permissions`, and Claude-only writer reconnect flows.
+ */
+function handleChatSubscribe(ws, data, dependencies) {
+    const targets = Array.isArray(data.sessions) ? data.sessions : [];
+    for (const target of targets) {
+        if (!target || typeof target !== 'object') {
+            continue;
+        }
+        const sessionId = typeof target.sessionId === 'string'
+            ? target.sessionId.trim()
+            : '';
+        if (!sessionId) {
+            continue;
+        }
+        const lastSeqRaw = target.lastSeq;
+        const epoch = target.streamEpoch;
+        if ((lastSeqRaw !== undefined && !isValidReplaySeq(lastSeqRaw, true))
+            || ('streamEpoch' in target && !isValidStreamEpoch(epoch))) {
+            sendProtocolError(ws, 'INVALID_SUBSCRIPTION', 'Invalid replay cursor.', sessionId);
+            continue;
+        }
+        const lastSeq = lastSeqRaw ?? 0;
+        const isProcessing = chatRunRegistry.isProcessing(sessionId);
+        // Future live events for this run should land on the socket that asked —
+        // this is what makes mid-stream page refreshes work for all providers.
+        // A session whose turn ended but whose background work is still going
+        // keeps producing events through the same writer (task progress, the
+        // turn the CLI pushes when a task reports), so a tab opened during that
+        // work attaches too; the registry keeps the run while the work lasts.
+        // The socket joins the session's audience whenever there is one: a
+        // resident engine can report after its run is over, and that report
+        // travels on the session's channel. The run itself only keeps the socket
+        // while it is running or while its session still has background work.
+        chatRunRegistry.attachConnection(sessionId, ws, {
+            includeRun: isProcessing || dependencies.runtime.hasBackgroundWork(sessionId),
+        });
+        // Pending approvals are tracked under the app session id inside the
+        // Claude runtime, so they can be looked up directly.
+        const pendingPermissions = dependencies.runtime.getPendingApprovalsForSession(sessionId);
+        const approvalNoteStatuses = dependencies.runtime.getApprovalNoteStatusesForSession?.(sessionId) || [];
+        const backgroundTasks = dependencies.runtime.getBackgroundTasksForSession?.(sessionId) || [];
+        // `lastSeq` is the session's authoritative watermark (clients realign to
+        // it); `stale` tells the client its `lastSeq` predates the replay buffer
+        // and it must refresh history over REST instead of trusting the replay.
+        // A new page loads completed turns through paginated REST history. Replaying
+        // the entire session would resurrect rows outside that page at its tail.
+        // Existing cursors still catch up across turns, including transient output.
+        const expectedRunId = typeof target.expectedRunId === 'string' && target.expectedRunId.trim()
+            ? target.expectedRunId.trim()
+            : undefined;
+        const currentSlotRun = chatRunRegistry.getRun(sessionId);
+        const matchedExpectedRun = expectedRunId
+            && currentSlotRun?.runId === expectedRunId
+            && ((target.replayScope === 'current_run' && epoch === undefined && lastSeq === 0)
+                || (epoch !== undefined && lastSeq > 0))
+            ? currentSlotRun
+            : undefined;
+        const activeRun = matchedExpectedRun ?? (isProcessing ? currentSlotRun : undefined);
+        const replayThisRun = isProcessing || Boolean(matchedExpectedRun);
+        const replayAfterSeq = target.replayScope === 'current_run'
+            && epoch === undefined && lastSeq === 0 && replayThisRun
+            ? activeRun?.replayAfterSeq
+            : undefined;
+        let replay = chatRunRegistry.replayEvents(sessionId, replayAfterSeq ?? lastSeq);
+        const changedEpoch = epoch !== undefined && epoch !== replay.streamEpoch;
+        if (changedEpoch)
+            replay = chatRunRegistry.replayEvents(sessionId, 0);
+        const effectiveLastSeq = matchedExpectedRun && !isProcessing
+            ? (matchedExpectedRun.completedLastSeq ?? replay.lastSeq)
+            : replay.lastSeq;
+        const replayFrames = matchedExpectedRun && !isProcessing
+            ? replay.events.filter((event) => typeof event.seq === 'number' && event.seq <= effectiveLastSeq)
+            : replay.events;
+        sendJson(ws, {
+            kind: 'chat_subscribed',
+            sessionId,
+            isProcessing,
+            lastSeq: effectiveLastSeq,
+            streamEpoch: replay.streamEpoch,
+            replayFromSeq: replayThisRun ? Math.max(replay.replayFromSeq, (replayAfterSeq ?? 0) + 1) : effectiveLastSeq + 1,
+            ...(replayAfterSeq !== undefined ? { replayAfterSeq } : {}),
+            ...(activeRun ? {
+                activeRunId: activeRun.runId,
+                ...(activeRun.baseRowId !== undefined ? { activeRunBaseRowId: activeRun.baseRowId } : {}),
+                replayCompleteForCurrentRun: activeRun.channel.lastDroppedSeq <= activeRun.replayAfterSeq,
+            } : {}),
+            stale: changedEpoch || replay.stale || (!replayThisRun && lastSeq < effectiveLastSeq),
+            pendingPermissions,
+            ...(approvalNoteStatuses.length > 0 ? { approvalNoteStatuses } : {}),
+            backgroundTasks,
+            backgroundWorkPending: dependencies.runtime.isBackgroundWorkPending(sessionId),
+            backgroundCanInterrupt: dependencies.runtime.canInterruptBackgroundWork?.(sessionId) ?? true,
+            backgroundWorkQueuesInput: readBackgroundWorkQueuesInput(sessionId, dependencies),
+            timestamp: new Date().toISOString(),
+        });
+        // Replay only for RUNNING runs (or an explicitly addressed recent runId),
+        // strictly after the ack. Completed runs are served over REST on normal
+        // page loads so client lastSeq=0 refreshes never duplicate history rows.
+        if (replayThisRun) {
+            for (const event of replayFrames) {
+                sendJson(ws, event);
+            }
+        }
+    }
+}
+/**
+ * Handles `chat.permission-response`: forwards a tool-approval decision to the
+ * pending approval resolver (Claude is the only provider with interactive
+ * approvals today, but the message is intentionally provider-neutral).
+ */
+function handlePermissionResponse(data, dependencies) {
+    if (typeof data.requestId !== 'string' || data.requestId.length === 0) {
+        return;
+    }
+    dependencies.runtime.resolveToolApproval(data.requestId, {
+        allow: Boolean(data.allow),
+        updatedInput: data.updatedInput,
+        message: typeof data.message === 'string' ? data.message : undefined,
+        rememberEntry: data.rememberEntry,
+    });
+}
+/**
+ * Handles authenticated chat websocket messages used by the main chat panel.
+ *
+ * Inbound protocol (client to server):
+ * - `chat.send`                { sessionId, content, options? }
+ * - `chat.abort`               { sessionId }
+ * - `chat.stop-task`           { sessionId, taskId }
+ * - `chat.subscribe`           { sessions: [{ sessionId, lastSeq? }] }
+ * - `chat.permission-response` { requestId, allow, updatedInput?, message?, rememberEntry? }
+ *
+ * Outbound protocol (server to client): every frame is `kind`-based — either
+ * a provider `NormalizedMessage` (with `seq`) or a gateway event
+ * (`chat_subscribed`, `session_upserted`, `loading_progress`,
+ * `protocol_error`).
+ */
+/**
+ * Runs a turn for a session with no client attached.
+ *
+ * Used by scheduled messages, which fire from a timer: there is no socket to
+ * report errors to and no audience to stream to. The run is registered exactly
+ * like an interactive one, so anyone who opens the session while it is going
+ * subscribes and replays it from the start, and the session shows as busy
+ * everywhere in the meantime.
+ *
+ * Resolves when the provider run settles. Returns false when the session has
+ * gone away or is busy without `interruptActiveRun`, which the caller reports
+ * on the schedule.
+ */
+export async function runDetachedChatTurn(input, dependencies) {
+    const session = sessionsDb.getSessionById(input.sessionId);
+    if (!session) {
+        return { started: false, error: 'The session no longer exists.' };
+    }
+    const taskTarget = input.taskContinuationTarget;
+    if (taskTarget && (session.provider !== 'codex'
+        || session.isArchived
+        || session.provider_session_id !== taskTarget.providerThreadId
+        || !session.project_path
+        || path.resolve(session.project_path) !== path.resolve(taskTarget.sessionProjectPath))) {
+        return { started: false, error: 'The original conversation is archived or its thread/workspace has changed.' };
+    }
+    const provider = session.provider;
+    if (!dependencies.runtime.hasRuntime(provider)) {
+        return { started: false, error: `Provider "${provider}" is not available.` };
+    }
+    if (input.taskContinuation && dependencies.runtime.hasSessionWork?.(input.sessionId)) {
+        return { started: false, busy: true, error: 'The conversation still has engine work; task delivery will wait.' };
+    }
+    const activeRun = chatRunRegistry.getRun(input.sessionId);
+    if (activeRun && activeRun.status === 'running') {
+        if (!input.interruptActiveRun) {
+            return { started: false, busy: true, error: 'A run was already in progress for this session.' };
+        }
+        // Same shape as `chat.abort`: cancel the provider run and emit the
+        // terminal `complete` on its behalf, so every watching client sees the
+        // interrupted run end before this turn's stream begins. The interrupted
+        // run's own dispatch settles later through completeRunIfCurrent, which is
+        // scoped to that run and cannot touch the one started here.
+        const aborted = await dependencies.runtime.abort(activeRun.provider, input.sessionId);
+        chatRunRegistry.completeRun(input.sessionId, {
+            exitCode: aborted ? 0 : 1,
+            aborted: true,
+            reason: 'superseded',
+        });
+    }
+    const waitForInputAcceptance = dependencies.runtime.supportsInputAcceptance?.(provider) === true;
+    return dispatchRun(null, input.userId, input.sessionId, session, { sessionId: input.sessionId, content: input.content, options: input.options ?? {} }, dependencies, {
+        ...(waitForInputAcceptance ? {
+            onBeforeInputAccepted: input.onBeforeInputAccepted,
+            onInputAccepted: () => input.onRunStarted?.(),
+        } : {}),
+        ...(input.taskContinuation ? { taskContinuation: input.taskContinuation } : {}),
+        ...(taskTarget ? { taskContinuationTarget: taskTarget } : {}),
+        ...(input.onEngineTurnStarted ? {
+            taskContinuationLifecycle: { onEngineTurnStarted: input.onEngineTurnStarted },
+        } : {}),
+    }, !waitForInputAcceptance && input.onRunStarted ? () => input.onRunStarted?.() : undefined);
+}
+export function handleChatConnection(ws, request, dependencies) {
+    console.log('[INFO] Chat WebSocket connected');
+    connectedClients.add(ws);
+    const userId = readRequestUserId(request);
+    ws.on('message', async (rawMessage) => {
+        let data;
+        try {
+            const parsed = parseIncomingJsonObject(rawMessage);
+            if (!parsed) {
+                throw new Error('Invalid websocket payload');
+            }
+            data = parsed;
+            const messageType = typeof data.type === 'string' ? data.type : '';
+            switch (messageType) {
+                case 'chat.edit-send':
+                    await handleChatEditSend(ws, userId, data, dependencies);
+                    return;
+                case 'chat.steer':
+                    await handleChatSteer(ws, data, dependencies);
+                    return;
+                case 'chat.side_question':
+                    handleChatSideQuestion(ws, data, dependencies);
+                    return;
+                case 'chat.send':
+                    await handleChatSend(ws, userId, data, dependencies);
+                    return;
+                case 'chat.abort':
+                    await handleChatAbort(ws, data, dependencies);
+                    return;
+                case 'chat.stop-task':
+                    await handleChatStopTask(ws, data, dependencies);
+                    return;
+                case 'chat.subscribe':
+                    handleChatSubscribe(ws, data, dependencies);
+                    return;
+                case 'chat.permission-response':
+                    handlePermissionResponse(data, dependencies);
+                    return;
+                default:
+                    sendProtocolError(ws, 'UNKNOWN_MESSAGE_TYPE', `Unknown message type "${messageType}".`);
+                    return;
+            }
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.error('[ERROR] Chat WebSocket error:', message);
+            // Stop failures belong to an existing session and do not finish its run.
+            // Preserve the request kind so clients show the error without dropping
+            // live activity or releasing queued messages.
+            const code = data?.type === 'chat.stop-task' ? 'TASK_STOP_FAILED'
+                : data?.type === 'chat.abort' ? 'ABORT_FAILED' : 'INTERNAL_ERROR';
+            sendProtocolError(ws, code, message, data ? readRequiredSessionId(data) ?? undefined : undefined);
+        }
+    });
+    ws.on('close', () => {
+        console.log('[INFO] Chat client disconnected');
+        connectedClients.delete(ws);
+    });
+}
+//# sourceMappingURL=chat-websocket.service.js.map

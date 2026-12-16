@@ -180,7 +180,11 @@ export class AntigravityAcpSessionManager {
       throw new Error(`Antigravity session ${appSessionId} is busy with another turn`);
     }
 
+    const requireSandbox = process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1';
     const skipPermissions = options.skipPermissions === true;
+    if (requireSandbox && skipPermissions) {
+      throw new Error('Antigravity bypass permissions is disabled on this instance.');
+    }
     const resumeId = existing?.handle?.sessionId ?? options.resumeProviderSessionId;
     if (existing && !existing.client.isClosed()) {
       const matching = existing.cwd === options.cwd && existing.skipPermissions === skipPermissions;
@@ -211,6 +215,7 @@ export class AntigravityAcpSessionManager {
       opening.signal.throwIfAborted();
 
       const spawnArgs = ['acp', '--add-dir', options.cwd];
+      if (requireSandbox) spawnArgs.push('--sandbox');
       if (skipPermissions) spawnArgs.push('--dangerously-skip-permissions');
       const client = new AntigravityAcpClient({
         enginePath: this.enginePath,

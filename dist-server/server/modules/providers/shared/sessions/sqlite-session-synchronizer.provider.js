@@ -1,0 +1,232 @@
+/**
+ * SQLite Session Synchronizer Base Class
+ *
+ * Template-method base for providers whose sessions are indexed in one shared
+ * SQLite database (zcode, antigravity, opencode). It owns the scan skeleton
+ * the three implementations used to duplicate: watch-file filtering, the
+ * high-water-mark incremental cursor, the short read-only connection
+ * discipline, the pending-app-session binding protocol, session-title
+ * resolution (lock/generated protocol), and the createSession upsert.
+ *
+ * Adapters contribute only what is genuinely provider-specific: the database
+ * path, the row-selection SQL, and the row → session-metadata mapping.
+ *
+ * @module sqlite-session-synchronizer
+ */
+import fsSync from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { sessionsDb } from '../../../../modules/database/index.js';
+import { normalizeProviderTimestamp, normalizeSessionName, readOptionalString } from '../../../../shared/utils.js';
+import { admitsWorkspacePath } from './workspace-admission.js';
+import { applySessionWorktreePlacement } from './session-worktree-placement.js';
+import { canonicalizeSessionProjectPath } from './session-project-path-canonicalization.js';
+import { resolveSessionTitle } from './session-title-resolution.js';
+/**
+ * Template-method base for SQLite-backed session synchronizers.
+ *
+ * Consumers: zcode, antigravity, and opencode session synchronizers. Follows
+ * the shared McpProvider/SkillsProvider style: public template methods,
+ * protected abstract hooks for provider data, and protected concrete helpers
+ * for the cross-provider protocol.
+ */
+export class SqliteSessionSynchronizer {
+    provider;
+    /** Cap for watcher-triggered incremental syncs; debouncing absorbs burst writes. */
+    incrementalSyncLimit = 100;
+    /**
+     * High-water mark of the latest row timestamp seen; incremental syncs read
+     * only strictly newer rows.
+     */
+    highWaterMark = 0;
+    constructor(provider) {
+        this.provider = provider;
+    }
+    /**
+     * Derives the watch target from the adapter's own facts: the directory
+     * holding the provider database, and the watched artifact names.
+     */
+    getSessionWatchTarget() {
+        return {
+            rootPath: path.dirname(this.getDatabasePath()),
+            isTargetFile: (filePath) => this.watchedFileBasenames.includes(path.basename(filePath)),
+        };
+    }
+    /**
+     * Full scan: selects all rows (optionally filtered server-side by the
+     * adapter's SQL) and upserts each one.
+     */
+    async synchronize(since) {
+        const result = await this.queryUpdatedSessions(since?.getTime() ?? null, null);
+        return result.processedCount;
+    }
+    /**
+     * Watcher-triggered incremental sync: only rows strictly newer than the
+     * high-water mark, capped at `incrementalSyncLimit` most-recent rows.
+     */
+    async synchronizeFile(filePath) {
+        if (!this.getSessionWatchTarget().isTargetFile(filePath)) {
+            return null;
+        }
+        const sinceMillis = this.highWaterMark > 0 ? this.highWaterMark : null;
+        const result = await this.queryUpdatedSessions(sinceMillis, this.incrementalSyncLimit);
+        return result.firstSessionId;
+    }
+    /**
+     * Secondary databases scanned in addition to the primary one, sharing the
+     * row schema and id space. Antigravity keeps the managed ACP directory's
+     * summaries there; empty by default (single-database providers).
+     */
+    getSecondaryDatabasePaths() {
+        return [];
+    }
+    /**
+     * True when the app row already carries this provider row's state, so the
+     * scan has nothing to apply and must not announce the session again.
+     *
+     * An adapter whose engine writes the app row itself uses this: OpenCode
+     * names a session on its own, and the runtime applies that name to the app
+     * row when the engine announces it. The scan that follows the engine's
+     * write would otherwise announce the same rename a second time, as a
+     * content change — which makes the client re-read the transcript and mark
+     * the session as needing attention.
+     */
+    isProviderStateAlreadyApplied(_row) {
+        return false;
+    }
+    /**
+     * Extracts the provider-native session id from a row. Adapters may override
+     * to add defensive filtering (zcode's subagent-prefix double-check).
+     */
+    getSessionId(row) {
+        return readOptionalString(row.id) ?? null;
+    }
+    /**
+     * Shared scan step: opens a short read-only connection, selects and filters
+     * rows, upserts each, and advances the high-water mark. Never throws.
+     *
+     * Async because the worktree placement lookup may spawn a git process per
+     * unseen session directory (cached, so steady-state scans stay git-free).
+     */
+    async queryUpdatedSessions(sinceMillis, limit) {
+        const dbPaths = [this.getDatabasePath(), ...this.getSecondaryDatabasePaths()];
+        let processedCount = 0;
+        let firstSessionId = null;
+        for (const dbPath of dbPaths) {
+            if (!fsSync.existsSync(dbPath)) {
+                continue;
+            }
+            const result = await this.queryUpdatedSessionsIn(dbPath, sinceMillis, limit);
+            processedCount += result.processedCount;
+            firstSessionId ??= result.firstSessionId;
+        }
+        return { processedCount, firstSessionId };
+    }
+    /**
+     * Runs one scan against a single database: opens a short read-only
+     * connection, selects and filters rows, upserts each, and advances the
+     * high-water mark. Never throws.
+     */
+    async queryUpdatedSessionsIn(dbPath, sinceMillis, limit) {
+        let db = null;
+        try {
+            db = new Database(dbPath, { readonly: true, fileMustExist: true });
+            const rows = this.selectSessionRows(db, sinceMillis, limit);
+            let processedCount = 0;
+            let firstSessionId = null;
+            for (const row of rows) {
+                const { updatedAtMs } = this.getRowTimestampsMs(row);
+                if (sinceMillis !== null && updatedAtMs <= sinceMillis) {
+                    continue;
+                }
+                const sessionId = await this.upsertSession(db, row);
+                if (sessionId) {
+                    processedCount += 1;
+                    firstSessionId ??= sessionId;
+                }
+                if (updatedAtMs > this.highWaterMark) {
+                    this.highWaterMark = updatedAtMs;
+                }
+            }
+            return { processedCount, firstSessionId };
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            console.warn(`${this.logTag} Failed to synchronize sessions:`, message);
+            return { processedCount: 0, firstSessionId: null };
+        }
+        finally {
+            if (db) {
+                db.close();
+            }
+        }
+    }
+    /**
+     * Upserts one provider row: binds pending app sessions, resolves the title
+     * against the lock/generated protocol, resolves the worktree placement, and
+     * writes the normalized session row.
+     */
+    async upsertSession(db, row) {
+        const sessionId = this.getSessionId(row);
+        if (!sessionId) {
+            return null;
+        }
+        const reportedProjectPath = this.getProjectPath(row);
+        if (!reportedProjectPath) {
+            return null;
+        }
+        // An engine that canonicalizes its session directory records a filesystem
+        // equivalent of the project the user opened; canonicalize before
+        // admission so the session files under the registered project instead of
+        // splitting a twin into the sidebar.
+        const projectPath = canonicalizeSessionProjectPath(reportedProjectPath);
+        if (!admitsWorkspacePath(projectPath)) {
+            return null;
+        }
+        this.bindPendingAppSession(sessionId, projectPath);
+        if (this.isProviderStateAlreadyApplied(row)) {
+            // Another path already wrote this provider state into the app row.
+            // Applying it again would announce a change the client has seen.
+            return null;
+        }
+        const derivedTitle = this.deriveSessionName(db, row);
+        const existingSession = sessionsDb.getSessionByProviderSessionId(sessionId)
+            ?? sessionsDb.getSessionById(sessionId);
+        const nextName = resolveSessionTitle({
+            nameLocked: existingSession?.name_locked === 1,
+            existingName: existingSession?.custom_name,
+            fallbackTitle: this.fallbackTitle,
+            derived: derivedTitle,
+        });
+        const { createdAtMs, updatedAtMs } = this.getRowTimestampsMs(row);
+        const placement = await applySessionWorktreePlacement(projectPath);
+        return sessionsDb.createSession(sessionId, this.provider, placement.projectPath, normalizeSessionName(nextName ?? undefined, this.fallbackTitle), normalizeProviderTimestamp(createdAtMs), normalizeProviderTimestamp(updatedAtMs), this.resolveJsonlPath(row), placement.worktree);
+    }
+    /**
+     * Binds a provider-discovered session id to a pending app session when one
+     * is waiting for it.
+     *
+     * Slow networks can let the sqlite watcher index the provider database
+     * before the runtime reports its provider id back through the websocket
+     * mapping. Binding that id to the fresh app row first keeps the watcher
+     * from creating a temporary provider-id sidebar entry for the same session.
+     */
+    bindPendingAppSession(sessionId, projectPath) {
+        const pendingAppSession = sessionsDb.getSessionByProviderSessionId(sessionId)
+            ?? sessionsDb.getSessionById(sessionId)
+            ?? sessionsDb.findLatestPendingAppSession(this.provider, projectPath);
+        if (pendingAppSession && !pendingAppSession.provider_session_id) {
+            sessionsDb.assignProviderSessionId(pendingAppSession.session_id, sessionId);
+        }
+    }
+    /**
+     * Transcript path recorded on the session row. Defaults to null: providers
+     * sharing one SQLite database must not point `jsonl_path` at it, or deleting
+     * a single app session could delete the whole store. Antigravity overrides
+     * this to probe its per-session brain directory.
+     */
+    resolveJsonlPath(_row) {
+        return null;
+    }
+}
+//# sourceMappingURL=sqlite-session-synchronizer.provider.js.map

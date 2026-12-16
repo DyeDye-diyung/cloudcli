@@ -325,3 +325,21 @@ test('print-root conversations resume over ACP now that the store is shared', as
     await manager.destroyAll();
   }
 });
+
+test('the pilot starts agy ACP with its sandbox flag and refuses bypass', async () => {
+  const manager = buildManager('load-ok');
+  process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX = '1';
+  try {
+    await assert.rejects(
+      manager.acquire('pilot-bypass', { cwd: stubDir, skipPermissions: true }),
+      /bypass permissions is disabled/,
+    );
+    await manager.acquire('pilot-sandbox', { cwd: stubDir });
+    const first = JSON.parse(fs.readFileSync(framesLog, 'utf8').split('\n')[0]);
+    assert.ok(first.argv.includes('--sandbox'));
+    assert.ok(!first.argv.includes('--dangerously-skip-permissions'));
+  } finally {
+    delete process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX;
+    await manager.destroyAll();
+  }
+});

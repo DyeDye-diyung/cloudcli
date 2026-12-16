@@ -1,0 +1,288 @@
+import { providerRegistry } from '../../../modules/providers/provider.registry.js';
+import { providerModelsService } from '../../../modules/providers/services/provider-models.service.js';
+import { sessionsService } from '../../../modules/providers/services/sessions.service.js';
+import { errorMessage } from '../../../shared/utils.js';
+const defaultDependencies = {
+    listProviders: () => providerRegistry.listProviders(),
+    resolveProvider: (provider) => providerRegistry.resolveProvider(provider),
+    resolveProviderSessionId: (sessionId) => sessionsService.resolveProviderSessionId(sessionId),
+    resolveTranscriptPath: (sessionId) => sessionsService.resolveTranscriptPath(sessionId),
+    resolveResumeModel: (provider, sessionId, requestedModel) => providerModelsService.resolveResumeModel(provider, sessionId, requestedModel),
+    getProviderModels: (provider) => providerModelsService.getProviderModels(provider),
+};
+/**
+ * Creates the application-facing provider runtime dispatcher.
+ *
+ * The provider registry owns each concrete runtime. This service supplies the
+ * registry-backed model/session lookups at execution time so runtime adapters
+ * never import services that resolve back through the registry.
+ */
+export function createProviderRuntimeService(dependencyOverrides = {}) {
+    const dependencies = { ...defaultDependencies, ...dependencyOverrides };
+    /**
+     * The entry that publishes an event to a session outside any run.
+     *
+     * The gateway owns it, and the composition root installs it after both
+     * modules exist. Until it is installed a runtime has no way to reach a
+     * session that has no round in flight.
+     */
+    let sessionEventPublisher;
+    /**
+     * The entry that issues and revokes the narrow credential a resident
+     * process carries.
+     *
+     * The composition root installs it with the task bridge, so the providers
+     * module never imports the task-continuations module.
+     */
+    let bridgeCredentialIssuer;
+    let bridgeCredentialRevoker;
+    /**
+     * The entry that records an MCP tool call the engine made.
+     *
+     * The composition root installs it with the task bridge's registry.
+     */
+    let engineToolCallRegistrar;
+    const createRuntimeContext = (provider) => ({
+        resolveProviderSessionId: dependencies.resolveProviderSessionId,
+        resolveTranscriptPath: dependencies.resolveTranscriptPath,
+        resolveResumeModel: (sessionId, requestedModel) => dependencies.resolveResumeModel(provider.id, sessionId, requestedModel),
+        getProviderModels: async () => dependencies.getProviderModels(provider.id),
+        normalizeMessage: (raw, sessionId) => provider.sessions.normalizeMessage(raw, sessionId),
+        publishSessionEvent: (appSessionId, message) => {
+            sessionEventPublisher?.(appSessionId, message);
+        },
+        createBridgeCredential: (input) => bridgeCredentialIssuer?.(input) ?? null,
+        revokeBridgeCredential: (token) => {
+            bridgeCredentialRevoker?.(token);
+        },
+        registerEngineToolCall: (call) => {
+            engineToolCallRegistrar?.(call);
+        },
+        resetLiveMessageState: provider.sessions.resetLiveMessageState
+            ? (sessionId) => provider.sessions.resetLiveMessageState?.(sessionId)
+            : undefined,
+        async isProviderInstalled() {
+            try {
+                return (await provider.auth.getStatus()).installed;
+            }
+            catch {
+                // Preserve the runtime's original error when installation probing fails.
+                return true;
+            }
+        },
+    });
+    const run = (providerName, command, options, writer) => {
+        const provider = dependencies.resolveProvider(providerName);
+        return provider.runtime.run(command, options, writer, createRuntimeContext(provider));
+    };
+    // Only runtimes that broadcast `background_tasks` can later clear this on the
+    // client, so the others never report it.
+    const isBackgroundWorkPending = (sessionId) => dependencies.listProviders()
+        .some((provider) => Boolean(provider.runtime.backgroundTasks?.isPending?.(sessionId)));
+    return {
+        run,
+        /** 供排队调度器判断能否安全尝试续轮，避免替换仍有后台任务的进程。 */
+        supportsInputAcceptance(providerName) {
+            return dependencies.resolveProvider(providerName).runtime.supportsInputAcceptance === true;
+        },
+        /**
+         * Installs the entry that publishes an event to a session outside any
+         * run. The composition root calls it with the gateway's publisher, so the
+         * providers module never imports the websocket module.
+         */
+        setSessionEventPublisher(publisher) {
+            sessionEventPublisher = publisher;
+        },
+        /**
+         * Installs the entry that records an MCP tool call the engine made. The
+         * composition root calls it with the task bridge's registry.
+         */
+        setBridgeCredentialIssuer(issuer) {
+            bridgeCredentialIssuer = issuer;
+        },
+        /**
+         * Installs the entry that revokes a bridge credential, for example when
+         * the process that carried it is gone.
+         */
+        setBridgeCredentialRevoker(revoker) {
+            bridgeCredentialRevoker = revoker;
+        },
+        /** Used by server composition to connect observed native calls to task authorization. */
+        setEngineToolCallRegistrar(registrar) {
+            engineToolCallRegistrar = registrar;
+        },
+        /** execution 模块按注册表发现可派发引擎，安装探测失败时保留可追踪的诊断。 */
+        async listExecutionProviders() {
+            return Promise.all(dependencies.listProviders().map(async (provider) => {
+                try {
+                    return { provider: provider.id, installed: Boolean(provider.runtime && (await provider.auth.getStatus()).installed), supportsTaskExecution: provider.runtime.supportsTaskExecution === true };
+                }
+                catch (error) {
+                    console.warn(`[ProviderRuntime] ${provider.id} 安装探测失败`, error);
+                    return { provider: provider.id, installed: false, supportsTaskExecution: false };
+                }
+            }));
+        },
+        hasRuntime(providerName) {
+            try {
+                return Boolean(dependencies.resolveProvider(providerName).runtime);
+            }
+            catch {
+                return false;
+            }
+        },
+        getRunner(provider) {
+            return (command, options, writer) => run(provider, command, options, writer);
+        },
+        /**
+         * What the engines report about the session's round.
+         */
+        getSessionActivity(sessionId) {
+            for (const provider of dependencies.listProviders()) {
+                const activity = provider.runtime.getSessionActivity?.(sessionId);
+                if (activity) {
+                    return activity;
+                }
+            }
+            return null;
+        },
+        /**
+         * Whether any engine still has work in the session.
+         */
+        hasSessionWork(sessionId) {
+            return dependencies.listProviders()
+                .some((provider) => provider.runtime.hasSessionWork?.(sessionId) === true);
+        },
+        /**
+         * Stops new work from starting in the session, so a caller can look at
+         * its state and act on it without a run slipping in.
+         */
+        closeSessionAdmission(sessionId) {
+            for (const provider of dependencies.listProviders()) {
+                provider.runtime.closeSessionAdmission?.(sessionId);
+            }
+        },
+        /**
+         * Releases the resources the session holds in every engine.
+         */
+        releaseSession(sessionId) {
+            for (const provider of dependencies.listProviders()) {
+                provider.runtime.releaseSession?.(sessionId);
+            }
+        },
+        /**
+         * Opens the session's admission again in every engine.
+         */
+        openSessionAdmission(sessionId) {
+            for (const provider of dependencies.listProviders()) {
+                provider.runtime.openSessionAdmission?.(sessionId);
+            }
+        },
+        async abort(providerName, sessionId) {
+            return Boolean(await dependencies.resolveProvider(providerName).runtime.abort(sessionId));
+        },
+        async stopBackgroundTask(providerName, sessionId, taskId) {
+            // A runtime that never holds background work has no task to stop.
+            const { runtime } = dependencies.resolveProvider(providerName);
+            return Boolean(await runtime.stopBackgroundTask?.(sessionId, taskId));
+        },
+        async steer(providerName, sessionId, command, options) {
+            // A runtime that cannot write into a running turn has nothing to steer.
+            const { runtime } = dependencies.resolveProvider(providerName);
+            return Boolean(await runtime.steer?.(sessionId, command, options));
+        },
+        /**
+         * Answers a side question on the provider's own session (upstream
+         * #1673). Never rejects: a missing runtime, a thrown resolve and a
+         * thrown call all come back as error outcomes, which is what the
+         * side-questions service settles the question with.
+         */
+        async askSideQuestion(providerName, request, sink) {
+            try {
+                const provider = dependencies.resolveProvider(providerName);
+                if (provider.runtime.askSideQuestion) {
+                    return await provider.runtime.askSideQuestion(request, sink, createRuntimeContext(provider));
+                }
+                // No runtime support: name it and stop, instead of guessing at an answer.
+                return { status: 'error', error: `Provider "${providerName}" has no side questions.`, answer: '' };
+            }
+            catch (error) {
+                return { status: 'error', error: errorMessage(error), answer: '' };
+            }
+        },
+        isBackgroundWorkPending,
+        hasBackgroundWork(sessionId) {
+            return isBackgroundWorkPending(sessionId) || dependencies.listProviders().some((provider) => (provider.runtime.listBackgroundWork?.() ?? []).some((entry) => entry.sessionId === sessionId));
+        },
+        resolveToolApproval(requestId, decision) {
+            for (const provider of dependencies.listProviders()) {
+                provider.runtime.permissions?.resolve(requestId, decision);
+            }
+        },
+        /**
+         * Resolves a pending tool approval with a structured receipt.
+         *
+         * Providers that expose `permissions.resolveWithReceipt` handle atomic
+         * locking, expiry reporting, and optional approval-note delivery directly.
+         * Providers without it fall back to `resolve` only when `requireNote` is
+         * not set (refusing `requireNote: true` so a note is never dropped silently).
+         */
+        async resolveToolApprovalWithReceipt(requestId, decision) {
+            const providers = dependencies.listProviders();
+            for (const provider of providers) {
+                if (!provider.runtime.permissions?.resolveWithReceipt)
+                    continue;
+                const receipt = await provider.runtime.permissions.resolveWithReceipt(requestId, decision);
+                if (receipt !== null) {
+                    return receipt;
+                }
+            }
+            if (decision.requireNote || (typeof decision.note === 'string' && decision.note.trim().length > 0)) {
+                return {
+                    ok: false,
+                    requestId,
+                    sessionId: null,
+                    provider: null,
+                    status: 'not_found',
+                    decisionCommitted: false,
+                    noteAccepted: false,
+                    noteStage: 'failed',
+                    noteTiming: null,
+                    code: 'APPROVAL_NOT_FOUND',
+                    error: 'No active approval request supporting notes was found for this requestId.',
+                };
+            }
+            return {
+                ok: false,
+                requestId,
+                sessionId: null,
+                provider: null,
+                status: 'not_found',
+                decisionCommitted: false,
+                noteAccepted: false,
+                noteStage: 'none',
+                noteTiming: null,
+                code: 'APPROVAL_NOT_FOUND',
+                error: 'No active approval request was found for this requestId.',
+            };
+        },
+        getPendingApprovalsForSession(sessionId) {
+            return dependencies.listProviders().flatMap((provider) => provider.runtime.permissions?.listPending(sessionId) ?? []);
+        },
+        getApprovalNoteStatusesForSession(sessionId) {
+            return dependencies.listProviders().flatMap((provider) => provider.runtime.permissions?.listApprovalNoteStatuses?.(sessionId) ?? []);
+        },
+        backgroundWorkQueuesInput(providerName, sessionId) {
+            return dependencies.resolveProvider(providerName).runtime.backgroundTasks?.queuesInput?.(sessionId) ?? true;
+        },
+        canInterruptBackgroundWork(sessionId) {
+            return dependencies.listProviders()
+                .every((provider) => provider.runtime.backgroundTasks?.canInterrupt?.(sessionId) !== false);
+        },
+        getBackgroundTasksForSession(sessionId) {
+            return dependencies.listProviders().flatMap((provider) => provider.runtime.backgroundTasks?.list(sessionId) ?? []);
+        },
+    };
+}
+export const providerRuntimeService = createProviderRuntimeService();
+//# sourceMappingURL=provider-runtime.service.js.map

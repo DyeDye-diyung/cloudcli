@@ -1,5 +1,5 @@
+import { cloudcliStatePath } from '@/cloudcli-state.js';
 import path from 'node:path';
-import os from 'node:os';
 
 import { z } from 'zod';
 
@@ -24,7 +24,7 @@ export function createExecutionModule(overrides: {
     if (service) return service;
     const roots = z.array(z.string().min(1)).min(1).parse(JSON.parse(process.env.CLOUDCLI_EXECUTION_ROOTS ?? '[]'));
     service = createExecutionService({
-      directory: process.env.CLOUDCLI_EXECUTION_DIR ?? path.join(os.homedir(), '.cloudcli', 'executions'),
+      directory: process.env.CLOUDCLI_EXECUTION_DIR ?? cloudcliStatePath('executions'),
       roots,
       capabilities: async (requestedProvider) => {
         const providers = (await runtime.listExecutionProviders()).filter((entry) => entry.installed && entry.supportsTaskExecution

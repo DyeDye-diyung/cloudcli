@@ -1,3 +1,4 @@
+import { cloudcliStatePath } from '@/cloudcli-state.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -452,7 +453,7 @@ function ensureClaudeThemeSettingsFile(theme: string): string | null {
   const contents = `${JSON.stringify({ theme })}\n`;
   let tempPath: string | null = null;
   try {
-    const filePath = path.join(os.homedir(), '.cloudcli', `claude-shell-theme-${theme}.json`);
+    const filePath = cloudcliStatePath(`claude-shell-theme-${theme}.json`);
     // Anything but the expected regular file is replaced; the rename never
     // opens what it replaces.
     if (readRegularConfigFile(filePath) !== contents) {

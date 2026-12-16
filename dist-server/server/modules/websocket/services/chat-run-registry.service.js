@@ -1,0 +1,553 @@
+import { randomUUID } from 'node:crypto';
+import { WS_OPEN_STATE } from '../../../modules/websocket/services/websocket-state.service.js';
+import { sessionsDb } from '../../../modules/database/index.js';
+import { recordRunOutcome } from '../../../modules/diagnostics/index.js';
+import { ChatSessionWriter } from '../../../modules/websocket/services/chat-session-writer.service.js';
+import { broadcastSessionUpserted } from '../../../modules/websocket/services/session-upsert-broadcast.service.js';
+import { CHAT_REPLAY_LIMITS } from '../../../../shared/protocol/frames.js';
+// One namespace for this gateway process, independent of run eviction/reset.
+const streamEpoch = randomUUID();
+/**
+ * How long a completed run stays available for replay. Covers the window
+ * between a run finishing and the client refreshing history over REST (for
+ * example when the browser tab was asleep while the run completed).
+ */
+const COMPLETED_RUN_RETENTION_MS = 5 * 60 * 1000;
+/**
+ * Upper bound on buffered events per session so a very long tool-heavy run
+ * cannot grow memory unbounded. When exceeded, the oldest events are dropped —
+ * a reconnecting client whose `lastSeq` predates the buffer falls back to a
+ * REST history refresh, which is always the authoritative source.
+ */
+const MAX_BUFFERED_EVENTS_PER_RUN = CHAT_REPLAY_LIMITS.events;
+const MAX_BUFFERED_EVENT_BYTES = CHAT_REPLAY_LIMITS.eventBytes;
+const MAX_BUFFERED_RUN_BYTES = CHAT_REPLAY_LIMITS.sessionBytes;
+const MAX_BUFFERED_TOTAL_BYTES = CHAT_REPLAY_LIMITS.totalBytes;
+let totalBufferedBytes = 0;
+function dropOldestEvent(channel) {
+    const removed = channel.events.shift();
+    const bytes = channel.eventBytes.shift() ?? 0;
+    channel.bufferedBytes -= bytes;
+    totalBufferedBytes -= bytes;
+    if (typeof removed?.seq === 'number')
+        channel.lastDroppedSeq = Math.max(channel.lastDroppedSeq, removed.seq);
+}
+function releaseBufferedEvents(channel) {
+    totalBufferedBytes -= channel.bufferedBytes;
+    channel.events.length = 0;
+    channel.eventBytes.length = 0;
+    channel.bufferedBytes = 0;
+}
+/**
+ * Active and recently-completed runs keyed by app session id.
+ *
+ * This map is the single in-memory source of truth for "is something running
+ * for this session" — the chat websocket handler, abort path, and subscribe
+ * path all consult it instead of asking each provider runtime individually.
+ */
+const runs = new Map();
+/**
+ * The same runs keyed by `runId`, for callers that address one round rather
+ * than the session's current slot. A completed run stays here for the same
+ * retention window as its replay buffer; after that, the event endpoint is
+ * gone and the caller falls back to the persisted result/history.
+ */
+const runsById = new Map();
+/**
+ * The event channels of the sessions that have been talked to, keyed by app
+ * session id.
+ *
+ * A channel outlives its runs: the next round of the conversation travels on
+ * the same channel, and a provider that reports in the background finds the
+ * audience it has to deliver to.
+ */
+const sessionChannels = new Map();
+/**
+ * Per-session monotonic sequence watermark.
+ *
+ * seq is a session-scoped contract: clients keep one `lastSeq` per session and
+ * send it back with `chat.subscribe`, so the counter must never restart when a
+ * new run begins. This map is the single owner of that watermark — the channel
+ * seeds its counter from it and every stamped event writes it back.
+ * It deliberately survives run switches and buffer eviction (entries are one
+ * number per session), so a reconnecting client's `lastSeq` stays comparable
+ * even when the previous run's buffer is long gone.
+ */
+const sessionWatermarks = new Map();
+/**
+ * Answers whether a completed run must stay registered a while longer. Set by
+ * the composition root to the provider runtimes' background-work check: a
+ * session whose turn ended but whose agents, workflows or commands are still
+ * running keeps sending live events through this run's writer, and a tab that
+ * subscribes meanwhile needs the run to attach to.
+ */
+let retainCompletedRun = () => false;
+/**
+ * Schedules one run's eviction. The timer is bound to the run it was armed
+ * for: a later run can take the session's slot while this one's retention —
+ * re-armed for as long as the guard holds — is still pending, and firing on
+ * the slot alone would evict that newer run early.
+ */
+function evictRunLater(run) {
+    const timer = setTimeout(() => {
+        runsById.delete(run.runId);
+        if (runs.get(run.appSessionId) !== run || run.status !== 'completed') {
+            return;
+        }
+        if (retainCompletedRun(run.appSessionId)) {
+            evictRunLater(run);
+            return;
+        }
+        releaseBufferedEvents(run.channel);
+        runs.delete(run.appSessionId);
+    }, COMPLETED_RUN_RETENTION_MS);
+    // Never keep the process alive just to evict a buffered run.
+    timer.unref?.();
+}
+/**
+ * Buffers one stamped event for replay and keeps the buffer within its bounds.
+ *
+ * The audience still receives an event that is too large to buffer: a
+ * reconnecting client must fetch its authoritative history instead of
+ * silently replaying across the hole.
+ */
+function bufferSessionEvent(channel, outbound) {
+    const bytes = Buffer.byteLength(JSON.stringify(outbound));
+    if (bytes > MAX_BUFFERED_EVENT_BYTES) {
+        channel.lastDroppedSeq = channel.lastSeq;
+        return;
+    }
+    channel.events.push(outbound);
+    channel.eventBytes.push(bytes);
+    channel.bufferedBytes += bytes;
+    totalBufferedBytes += bytes;
+    while (channel.events.length > MAX_BUFFERED_EVENTS_PER_RUN || channel.bufferedBytes > MAX_BUFFERED_RUN_BYTES) {
+        dropOldestEvent(channel);
+    }
+    while (totalBufferedBytes > MAX_BUFFERED_TOTAL_BYTES) {
+        // The oldest session goes first, so the conversations that are still
+        // streaming keep their history and the quiet ones lose it.
+        const candidates = [...sessionChannels.values()]
+            .filter((entry) => entry.events.length > 0)
+            .sort((a, b) => a.createdAt - b.createdAt);
+        if (!candidates[0])
+            break;
+        dropOldestEvent(candidates[0]);
+    }
+}
+/**
+ * Stamps one event with the session's next sequence number.
+ *
+ * Provider-native ids never leave the backend, so the session id is remapped
+ * to the app session id here as well.
+ */
+function stampSessionEvent(channel, message) {
+    channel.lastSeq += 1;
+    sessionWatermarks.set(channel.appSessionId, channel.lastSeq);
+    return {
+        ...message,
+        sessionId: channel.appSessionId,
+        seq: channel.lastSeq,
+        streamEpoch,
+    };
+}
+/**
+ * Decorates one outbound live event for a run and records it in the event log.
+ *
+ * Responsibilities:
+ * 1. Remap `sessionId` (and `actualSessionId` on `complete`) to the stable
+ *    app session id — provider-native ids never leave the backend.
+ * 2. Assign the next `seq` so clients can detect/replay gaps.
+ * 3. Buffer the event for `chat.subscribe` replay.
+ * 4. Flip the run to `completed` when the terminal `complete` event passes by.
+ */
+function decorateAndRecordEvent(run, message) {
+    // Exactly-one-complete contract: when a run is aborted the chat handler
+    // emits the terminal `complete` immediately, but the killed runtime may
+    // still emit its own `complete` from its exit handler moments later.
+    // Whichever arrives first wins; the duplicate is dropped here.
+    if (message.kind === 'complete' && run.status === 'completed') {
+        return null;
+    }
+    const outbound = stampSessionEvent(run.channel, message);
+    if (message.kind === 'complete') {
+        // The provider may report its own id here; the frontend only ever knows
+        // the app id, so the "actual" id is by definition the app id as well.
+        outbound.actualSessionId = run.appSessionId;
+        run.status = 'completed';
+        run.completedAt = Date.now();
+        run.completedLastSeq = run.channel.lastSeq;
+        // Every run leaves through this one branch, whichever runtime produced it
+        // and whoever decided it should stop, so this is the only place that can
+        // record why it ended without each provider having to remember to.
+        recordRunOutcome({
+            sessionId: run.appSessionId,
+            provider: run.provider,
+            reason: run.endReason ?? (readExitCode(message) === 0 ? 'engine_completed' : 'engine_failed'),
+            exitCode: readExitCode(message),
+            startedAt: run.startedAt,
+            endedAt: run.completedAt,
+            eventCount: run.channel.events.length + 1,
+            lastSeq: run.channel.lastSeq,
+        });
+        evictRunLater(run);
+    }
+    bufferSessionEvent(run.channel, outbound);
+    return outbound;
+}
+/**
+ * Decorates one event that belongs to the session rather than to a run.
+ *
+ * A background report travels here: it is stamped and buffered like any other
+ * event, but it never flips a run to `completed` and never invents one, so a
+ * session with no round in flight does not start looking busy.
+ */
+function decorateSessionEvent(channel, message) {
+    // A terminal event belongs to a run's contract. A session-level event that
+    // carried one would end a round nobody started.
+    if (message.kind === 'complete') {
+        return null;
+    }
+    const outbound = stampSessionEvent(channel, message);
+    bufferSessionEvent(channel, outbound);
+    return outbound;
+}
+/** Reads a terminal event's exit code, defaulting to a failure it cannot read. */
+function readExitCode(message) {
+    const value = message.exitCode;
+    return typeof value === 'number' ? value : 1;
+}
+/**
+ * Records the provider-native session id for a run and persists the
+ * app-id-to-provider-id mapping so history fetches and future resumes can
+ * address the provider transcript.
+ *
+ * Called from the gateway writer when the runtime either calls
+ * `setSessionId(...)` or emits its `session_created` event — whichever
+ * happens first wins; later calls with the same id are no-ops.
+ *
+ * A `replacement` descriptor means the engine started a different session than
+ * the one this run resumed (Claude, after its first prompt was edited). The app
+ * row must then move to the replacement transcript — `assignProviderSessionId`
+ * would keep the old `jsonl_path` — and the transcript it leaves behind must be
+ * retired so the indexer never offers it back as its own conversation.
+ */
+function recordProviderSessionId(run, providerSessionId, replacement) {
+    if (!providerSessionId || run.providerSessionId === providerSessionId) {
+        return;
+    }
+    run.providerSessionId = providerSessionId;
+    try {
+        if (replacement) {
+            sessionsDb.repointSessionToProviderSession(run.appSessionId, {
+                providerSessionId,
+                jsonlPath: replacement.transcriptPath,
+                supersedePrevious: true,
+            });
+        }
+        else {
+            sessionsDb.assignProviderSessionId(run.appSessionId, providerSessionId);
+        }
+        void broadcastSessionUpserted(run.appSessionId).catch((error) => {
+            const message = error instanceof Error ? error.message : String(error);
+            console.error('[ChatRunRegistry] Failed to broadcast canonical session mapping', {
+                appSessionId: run.appSessionId,
+                providerSessionId,
+                error: message,
+            });
+        });
+    }
+    catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error('[ChatRunRegistry] Failed to persist provider session id mapping', {
+            appSessionId: run.appSessionId,
+            providerSessionId,
+            error: message,
+        });
+    }
+}
+/**
+ * The event channel of a session, created when the session is first talked to.
+ *
+ * The channel keeps the session's audience, so a provider that reports after
+ * its round ended still reaches the tabs that are watching the conversation.
+ */
+function ensureSessionChannel(appSessionId, options) {
+    const existing = sessionChannels.get(appSessionId);
+    if (existing) {
+        return existing;
+    }
+    pruneSessionChannels();
+    const channel = {
+        appSessionId,
+        audience: new Set(),
+        // Continue the session's watermark: a client that watched the previous
+        // run keeps one `lastSeq` per session, so a fresh counter per run would
+        // make its replay filter silently drop the new run's events.
+        lastSeq: sessionWatermarks.get(appSessionId) ?? 0,
+        createdAt: Date.now(),
+        events: [],
+        eventBytes: [],
+        bufferedBytes: 0,
+        lastDroppedSeq: 0,
+        writer: null,
+    };
+    channel.writer = new ChatSessionWriter({
+        connection: null,
+        audience: channel.audience,
+        userId: options.userId,
+        provider: options.provider,
+        providerSessionId: null,
+        onProviderSessionId: () => { },
+        decorateOutboundEvent: (message) => decorateSessionEvent(channel, message),
+    });
+    sessionChannels.set(appSessionId, channel);
+    return channel;
+}
+/**
+ * Drops the channels that no run, no event and no socket needs any more.
+ *
+ * A channel outlives the run that created it, because a resident engine
+ * reports on it after the run is over. One that nothing points at any more
+ * would only keep its sockets alive.
+ */
+function pruneSessionChannels() {
+    for (const [sessionId, channel] of sessionChannels) {
+        for (const connection of channel.audience) {
+            if (connection.readyState !== WS_OPEN_STATE) {
+                channel.audience.delete(connection);
+            }
+        }
+        if (!runs.has(sessionId) && channel.events.length === 0 && channel.audience.size === 0) {
+            sessionChannels.delete(sessionId);
+        }
+    }
+}
+/**
+ * Registry of live provider runs keyed by the stable app session id.
+ *
+ * The registry is what makes the websocket protocol provider-independent:
+ * every run gets a `ChatSessionWriter` that remaps provider-native session
+ * ids to the app id, assigns `seq` numbers, and buffers events for replay —
+ * regardless of which provider runtime produced them.
+ */
+export const chatRunRegistry = {
+    /** Installs the check that keeps a completed run registered while its session still has background work. */
+    setRetentionGuard(guard) {
+        retainCompletedRun = guard;
+    },
+    /**
+     * Starts tracking a run and returns it, or `null` when a run is already in
+     * progress for the session (callers must reject the duplicate send).
+     */
+    startRun(input) {
+        const existing = runs.get(input.appSessionId);
+        if (existing && existing.status === 'running') {
+            return null;
+        }
+        const channel = ensureSessionChannel(input.appSessionId, {
+            userId: input.userId,
+            provider: input.provider,
+        });
+        // The socket that asked for the run also watches the session, so the
+        // events that belong to the session reach it as well.
+        if (input.connection) {
+            channel.audience.add(input.connection);
+        }
+        const run = {
+            appSessionId: input.appSessionId,
+            runId: randomUUID(),
+            provider: input.provider,
+            providerSessionId: input.providerSessionId,
+            status: 'running',
+            channel,
+            get lastSeq() {
+                return channel.lastSeq;
+            },
+            get events() {
+                return channel.events;
+            },
+            get bufferedBytes() {
+                return channel.bufferedBytes;
+            },
+            writer: null,
+            replayAfterSeq: channel.lastSeq,
+            ...(input.baseRowId !== undefined ? { baseRowId: input.baseRowId } : {}),
+            startedAt: Date.now(),
+            completedAt: null,
+            endReason: null,
+        };
+        run.writer = new ChatSessionWriter({
+            connection: input.connection,
+            // The sockets watching the conversation when the round starts. A tab that
+            // opens the conversation later joins the session's audience, not this
+            // round's: it replays what it missed instead.
+            audience: new Set(channel.audience),
+            userId: input.userId,
+            sessionName: input.sessionName,
+            provider: input.provider,
+            providerSessionId: input.providerSessionId,
+            // Run writers track the notification reply preview; the session-channel
+            // writer (created without this) deliberately records nothing.
+            appSessionId: input.appSessionId,
+            onProviderSessionId: (providerSessionId, replacement) => {
+                recordProviderSessionId(run, providerSessionId, replacement);
+            },
+            decorateOutboundEvent: (message) => decorateAndRecordEvent(run, message),
+        });
+        runs.set(input.appSessionId, run);
+        runsById.set(run.runId, run);
+        return run;
+    },
+    getRun(appSessionId) {
+        return runs.get(appSessionId);
+    },
+    /** Looks up one round by the id `startRun` returned; used by the Agent API event cursor. */
+    getRunById(runId) {
+        return runsById.get(runId);
+    },
+    isProcessing(appSessionId) {
+        return runs.get(appSessionId)?.status === 'running';
+    },
+    listRunningRuns() {
+        return Array.from(runs.values())
+            .filter((run) => run.status === 'running')
+            .map((run) => ({
+            sessionId: run.appSessionId,
+            runId: run.runId,
+            provider: run.provider,
+            startedAt: run.startedAt,
+            lastSeq: run.channel.lastSeq,
+        }));
+    },
+    listRecentCompletedRuns() {
+        const now = Date.now();
+        return Array.from(runs.values())
+            .filter((run) => run.status === 'completed'
+                && run.completedAt !== null
+                && now - run.completedAt <= COMPLETED_RUN_RETENTION_MS)
+            .map((run) => ({
+            sessionId: run.appSessionId,
+            runId: run.runId,
+            provider: run.provider,
+            startedAt: run.startedAt,
+            completedAt: run.completedAt,
+            lastSeq: run.completedLastSeq ?? run.channel.lastSeq,
+        }));
+    },
+    /**
+     * Adds a websocket connection to a session's audience.
+     *
+     * This is the generic replacement for the Claude-only writer reconnect:
+     * after a page refresh the new socket subscribes and immediately starts
+     * receiving the still-running stream, for every provider.
+     *
+     * Subscribing does not take the stream away from sockets that were already
+     * watching — a session open in two places stays live in both, and the
+     * refreshed tab's abandoned socket is dropped when the next event finds it
+     * closed. Replay stays per-connection because each client sends its own
+     * `lastSeq` with `chat.subscribe`.
+     */
+    attachConnection(appSessionId, connection, options) {
+        // The session's audience is for the events that belong to the session
+        // rather than to a round: a resident engine reports on it after its run
+        // is over. A session that has not run yet has no channel, because a
+        // resident engine only exists once a round ran in this process.
+        const channel = sessionChannels.get(appSessionId);
+        if (channel) {
+            channel.audience.add(connection);
+            pruneSessionChannels();
+        }
+        const run = runs.get(appSessionId);
+        if (!run) {
+            return Boolean(channel);
+        }
+        const includeRun = options?.includeRun ?? run.status === 'running';
+        if (includeRun) {
+            // A run that is still going, or one that the session's background work
+            // keeps alive, delivers its later events to the socket as well.
+            run.writer.updateWebSocket(connection);
+            return true;
+        }
+        // A finished run keeps its own audience: a socket that opens the
+        // conversation afterwards does not receive that run's late events, it
+        // replays them instead.
+        return Boolean(channel);
+    },
+    /**
+     * Publishes one event to a session outside any run.
+     *
+     * A resident provider can report after its round ended — the engine starts
+     * a turn of its own to deliver a background result. That event belongs to
+     * the session: it is stamped with the session's next sequence number,
+     * buffered for replay and delivered to the session's audience, but it never
+     * makes the session look busy and never ends a round.
+     */
+    publishSessionEvent(appSessionId, message) {
+        const channel = ensureSessionChannel(appSessionId, {
+            userId: null,
+            provider: message.provider ?? 'codex',
+        });
+        channel.writer.send(message);
+    },
+    /**
+     * Returns the events a reconnecting client missed, plus the authoritative
+     * replay state for `chat.subscribe`'s ack.
+     *
+     * `stale` is true when the client's `afterSeq` predates the oldest buffered
+     * event: the middle of the stream was dropped (the per-session buffer cap or
+     * the completed-run retention window), replay cannot bridge the gap, and the
+     * client must refresh history over REST instead of trusting the replay.
+     */
+    replayEvents(appSessionId, afterSeq) {
+        const lastSeq = sessionWatermarks.get(appSessionId) ?? 0;
+        const channel = sessionChannels.get(appSessionId);
+        if (!channel) {
+            return { events: [], lastSeq, stale: afterSeq !== lastSeq, streamEpoch, replayFromSeq: lastSeq + 1 };
+        }
+        const events = channel.events.filter((event) => typeof event.seq === 'number' && event.seq > afterSeq);
+        const oldestBuffered = channel.events.find((event) => typeof event.seq === 'number')?.seq;
+        const replayFromSeq = Math.max(channel.lastDroppedSeq + 1, oldestBuffered ?? lastSeq + 1);
+        return { events, lastSeq, stale: afterSeq < replayFromSeq - 1 || afterSeq > lastSeq, streamEpoch, replayFromSeq };
+    },
+    /**
+     * Emits a synthetic terminal `complete` if (and only if) the run is still
+     * marked running. Used when a provider runtime throws or resolves without
+     * having produced its own terminal event, and by the abort path.
+     */
+    completeRun(appSessionId, opts) {
+        const run = runs.get(appSessionId);
+        if (!run || run.status !== 'running') {
+            return;
+        }
+        run.endReason = opts.reason;
+        run.writer.sendComplete(opts);
+    },
+    /**
+     * Safety-net variant of `completeRun` scoped to one specific run: a no-op
+     * unless `run` is still the session's current, running run. A runtime
+     * promise can resolve after its own `complete` already streamed AND a new
+     * run has replaced it in the registry (a queued message sends within
+     * milliseconds of the previous turn ending) — the session-keyed
+     * `completeRun` would terminate that newer run.
+     */
+    completeRunIfCurrent(run, opts) {
+        if (runs.get(run.appSessionId) !== run || run.status !== 'running') {
+            return;
+        }
+        run.endReason = opts.reason;
+        run.writer.sendComplete(opts);
+    },
+    /**
+     * Test-only escape hatch: clears every tracked run, channel and sequence
+     * watermark.
+     */
+    clearAll() {
+        runs.clear();
+        runsById.clear();
+        sessionChannels.clear();
+        totalBufferedBytes = 0;
+        sessionWatermarks.clear();
+    },
+};
+//# sourceMappingURL=chat-run-registry.service.js.map

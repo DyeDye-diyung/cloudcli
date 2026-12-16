@@ -1,0 +1,93 @@
+/**
+ * Antigravity Data Root
+ *
+ * Single source of truth for every Antigravity CLI (agy) filesystem location.
+ * The auth, models, sessions, and session-synchronizer providers plus the
+ * sessions watcher all resolve their paths here, so the
+ * `CLOUDCLI_ANTIGRAVITY_DATA_DIR` override (used by tests and sandboxed
+ * setups) applies uniformly — a watcher on the override root never fires
+ * events that a synchronizer then reads from the default root.
+ *
+ * @module antigravity-data-root
+ */
+import os from 'node:os';
+import path from 'node:path';
+/**
+ * Resolves the Antigravity CLI data root (`~/.gemini/antigravity-cli` by
+ * default). `CLOUDCLI_ANTIGRAVITY_DATA_DIR` overrides it so tests can point
+ * file lookups at an isolated fixture tree instead of the real home directory.
+ * Consumed by the auth, models, sessions, and session-synchronizer providers
+ * (via this module) and by the sessions watcher (via the module barrel).
+ */
+export function getAntigravityDataRoot() {
+    return process.env.CLOUDCLI_ANTIGRAVITY_DATA_DIR
+        ?? path.join(os.homedir(), '.gemini', 'antigravity-cli');
+}
+/** The runtime passes this Gemini-relative directory to agy when starting ACP. */
+/**
+ * The retired managed directory: ACP sessions created before the runtime
+ * switched to the user's own data directory wrote their conversations and
+ * summaries here. Kept on the read paths (history, brain roots, token
+ * usage) so that history stays readable; new sessions never write here.
+ */
+export const ACP_APP_DATA_DIR_NAME = 'cloudcli-acp';
+/**
+ * ACP settings, transcript lookups, and token snapshots share the same root.
+ * Used by the Antigravity runtime, session manager, and brain path helpers.
+ */
+export function getAntigravityAcpDataRoot() {
+    return path.join(os.homedir(), '.gemini', ACP_APP_DATA_DIR_NAME);
+}
+/**
+ * Resolves the conversation summaries SQLite database that agy maintains for
+ * session indexing. Consumed by the session synchronizer (reads rows) and by
+ * the sessions watcher (matches the file name it listens for).
+ */
+export function getAntigravitySummariesDbPath() {
+    return path.join(getAntigravityDataRoot(), 'conversation_summaries.db');
+}
+/**
+ * Resolves the `settings.json` file where agy persists the user's default
+ * model. Consumed by the models provider's default-model fallback.
+ */
+export function getAntigravitySettingsPath() {
+    return path.join(getAntigravityDataRoot(), 'settings.json');
+}
+/**
+ * Resolves the OAuth token file written by a completed `agy` login — the only
+ * file that counts as authenticated. Consumed by the auth provider.
+ */
+export function getAntigravityOauthTokenPath() {
+    return path.join(getAntigravityDataRoot(), 'antigravity-oauth-token');
+}
+/**
+ * Returns the brain directory roots whose contents the File Tree module may
+ * read on the user's behalf: the print and ACP roots' `brain` directories plus
+ * the pre-1.1 legacy `~/.gemini/antigravity/brain` tree kept for old
+ * installations. Consumed by the File Tree composition root, which injects
+ * them as the read-only allowlist for external plan documents that Antigravity
+ * links to from chat messages.
+ */
+export function getAntigravityBrainRoots() {
+    return [
+        path.join(getAntigravityDataRoot(), 'brain'),
+        path.join(getAntigravityAcpDataRoot(), 'brain'),
+        path.join(os.homedir(), '.gemini', 'antigravity', 'brain'),
+    ];
+}
+/**
+ * Returns transcript.jsonl candidates for one session, newest layout first:
+ * the print and ACP brain directories, then the pre-1.1 legacy
+ * `~/.gemini/antigravity` tree kept for old installations. Consumed by the
+ * sessions provider's history loader. `safeSessionId` must already be
+ * sanitized with `sanitizeLeafDirectoryName`.
+ */
+export function getAntigravityTranscriptCandidates(safeSessionId) {
+    return [
+        path.join(getAntigravityDataRoot(), 'brain', safeSessionId, '.system_generated', 'logs', 'transcript.jsonl'),
+        // The ACP runtime's sessions live under the managed data directory.
+        path.join(getAntigravityAcpDataRoot(), 'brain', safeSessionId, '.system_generated', 'logs', 'transcript.jsonl'),
+        path.join(os.homedir(), '.gemini', 'antigravity', 'brain', safeSessionId, '.system_generated', 'logs', 'transcript.jsonl'),
+    ];
+}
+//# sourceMappingURL=antigravity-data-root.js.map

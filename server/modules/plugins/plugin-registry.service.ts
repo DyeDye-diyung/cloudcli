@@ -1,4 +1,5 @@
 // @ts-nocheck -- the registry's dynamic manifest schema is narrowed by Plugins service adapters.
+import { cloudcliStatePath } from '@/cloudcli-state.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -9,8 +10,8 @@ import {
   createPluginGitError, createPluginGitSpawnError, getPluginGitSpawnOptions, stopPluginGitOnServerExit,
 } from './plugin-git.service.js';
 
-const PLUGINS_DIR = path.join(os.homedir(), '.cloudcli', 'plugins');
-const PLUGINS_CONFIG_PATH = path.join(os.homedir(), '.cloudcli', 'plugins.json');
+const PLUGINS_DIR = cloudcliStatePath('plugins');
+const PLUGINS_CONFIG_PATH = cloudcliStatePath('plugins.json');
 const LEGACY_PLUGINS_DIR = path.join(os.homedir(), '.claude-code-ui', 'plugins');
 const LEGACY_PLUGINS_CONFIG_PATH = path.join(os.homedir(), '.claude-code-ui', 'plugins.json');
 
@@ -23,7 +24,7 @@ let legacyMigrationDone = false;
  * broken legacy tree never blocks plugin scanning.
  */
 export function migrateLegacyPluginPaths(options = {}) {
-  if (legacyMigrationDone && !options.force) return;
+  if (process.env.CLOUDCLI_STATE_DIR || (legacyMigrationDone && !options.force)) return;
   legacyMigrationDone = true;
   const fromDir = options.fromDir || LEGACY_PLUGINS_DIR;
   const fromConfig = options.fromConfig || LEGACY_PLUGINS_CONFIG_PATH;
@@ -68,7 +69,7 @@ function sanitizeRepoUrl(raw) {
   }
 }
 const ALLOWED_TYPES = ['react', 'module'];
-const ALLOWED_SLOTS = ['tab'];
+const ALLOWED_SLOTS = ['tab', 'permission-card'];
 
 export function getPluginsConfig() {
   migrateLegacyPluginPaths();
@@ -131,6 +132,13 @@ export function validateManifest(manifest) {
     if (!Array.isArray(manifest.toolRenderers) || manifest.toolRenderers.length > 50
       || !manifest.toolRenderers.every(p => typeof p === 'string' && /^[A-Za-z0-9_.-]+\*?$/.test(p))) {
       return { valid: false, error: 'toolRenderers must be an array of tool names or prefixes ending in "*"' };
+    }
+  }
+
+  if (manifest.permissionCardProviders !== undefined) {
+    if (!Array.isArray(manifest.permissionCardProviders) || manifest.permissionCardProviders.length > 20
+      || !manifest.permissionCardProviders.every(p => typeof p === 'string' && /^(\*|[a-z0-9_-]{1,40})$/.test(p))) {
+      return { valid: false, error: 'permissionCardProviders must be an array of provider ids or "*"' };
     }
   }
 
@@ -407,6 +415,7 @@ export function scanPlugins() {
         server: manifest.server || null,
         permissions: manifest.permissions || [],
         toolRenderers: manifest.toolRenderers || [],
+        permissionCardProviders: manifest.permissionCardProviders || [],
         enabled: config[manifest.name]?.enabled !== false, // enabled by default
         dirName: entry.name,
         repoUrl,

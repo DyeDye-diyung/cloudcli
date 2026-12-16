@@ -167,6 +167,9 @@ export const scheduledJobsSettingsService = {
    * an agent-created task defaults to the engine that created it.
    */
   async registerAgentMcp() {
+    if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
+      return { name: SCHEDULED_JOBS_MCP_SERVER_NAME, command: '', args: [], results: [] };
+    }
     const { command, args } = getMcpCommand();
     const results = await providerMcpService.addMcpServerToAllProviders({
       name: SCHEDULED_JOBS_MCP_SERVER_NAME,
@@ -185,6 +188,9 @@ export const scheduledJobsSettingsService = {
   },
 
   async unregisterAgentMcp() {
+    if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
+      return { name: SCHEDULED_JOBS_MCP_SERVER_NAME, results: [] };
+    }
     const results = await providerMcpService.removeMcpServerFromAllProviders({
       name: SCHEDULED_JOBS_MCP_SERVER_NAME,
       scope: 'user',
@@ -198,6 +204,9 @@ export const scheduledJobsSettingsService = {
    * installed or added after the toggle was flipped still get the bridge.
    */
   async syncAgentMcpIfNeeded() {
+    if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
+      return { synced: false as const, reason: 'disabled' };
+    }
     if (!readSettings().enabled) {
       return { synced: false as const, reason: 'disabled' };
     }
