@@ -304,3 +304,7 @@ MCP 客户端连接断开不关闭会话。运行记录与查询游标由 execut
 `contextCleared` 标记的分隔行（前端 MessageComponent 渲染为「上下文已清空」分隔条）。同步器在**项目准入之前**
 检查 superseded 并补记转录路径（`recordSupersededTranscriptPath`），所以先清空、后被索引的文件也能回读。
 `/clear` 内建命令与 composer 橡皮擦按钮都走同一条客户端链：确认 → 调 API → 清 token 计数 → 重载历史。
+
+## 严格续跑与近期完成运行重放
+
+`chat.send` 支持携带 `strictAntigravityResume` 对账载荷，由网关核验会话映射、模型档位、权限模式与服务端轮次溯源后回发 `strict_resume_accepted` 并启动单轮严格续聊。`chatRunRegistry` 在保留窗口内记录近期已完成运行的结束水位（`completedLastSeq`），`chat.subscribe` 指定匹配的 `expectedRunId` 时可精确重放短轮次终态帧（含失败 `complete` 上的 `terminalCode` 与 `terminalNativeStep`），不影响普通页面 `lastSeq=0` 走 REST 历史的加载语义。

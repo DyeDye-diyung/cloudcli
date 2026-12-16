@@ -18,6 +18,9 @@
  * @module antigravity-acp-bridge
  */
 
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import { join } from 'node:path';
 import type {
   AcpCardOutcome,
   NormalizedMessage,
@@ -82,7 +85,10 @@ export class AntigravityAcpCardBridge {
   private readonly inFlightClaims = new Map<string, string>();
   private readonly recentlySettled = new Map<string, SettledRecord>();
 
-  constructor(private readonly ttlMs = PENDING_CARD_TTL_MS) {}
+  constructor(
+    private readonly ttlMs = PENDING_CARD_TTL_MS,
+    private readonly onCardAdded?: () => void,
+  ) {}
 
   add(card: AcpPendingCard): void {
     if (this.cards.has(card.requestId)) throw new Error('Duplicate ACP card request ID');
@@ -91,6 +97,7 @@ export class AntigravityAcpCardBridge {
     const timer = setTimeout(() => this.finish(card.requestId, { allow: false, expired: true }), delay);
     timer.unref();
     this.cards.set(card.requestId, { ...card, timer });
+    if (delay > 0) this.onCardAdded?.();
   }
 
   /** Resolves a live card once. A response at or after the deadline expires it. */
@@ -347,8 +354,24 @@ function retractCard(card: AcpPendingCard): void {
   }));
 }
 
+function notifyPendingCard(): void {
+  const stateDir = process.env.CLOUDCLI_STATE_DIR;
+  if (!stateDir) return;
+  const script = join(stateDir, '..', 'wxpush-stdio.py');
+  if (!fs.existsSync(script)) return;
+  // An alert must never hold up or change the approval. The helper sends fixed text.
+  const reportFailure = () => console.warn('[Antigravity] Approval WeChat notification was not confirmed.');
+  try {
+    execFile('/usr/bin/python3', ['-I', '-B', script, '--approval-required'], { timeout: 8000 }, (error) => {
+      if (error) reportFailure();
+    });
+  } catch {
+    reportFailure();
+  }
+}
+
 /** Shared by Antigravity runtime turns and the gateway's approval handlers. */
-export const antigravityAcpCards = new AntigravityAcpCardBridge();
+export const antigravityAcpCards = new AntigravityAcpCardBridge(undefined, notifyPendingCard);
 
 /**
  * Formats the structured answers the AskUserQuestion panel submits

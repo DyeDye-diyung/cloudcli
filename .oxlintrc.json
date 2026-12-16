@@ -106,6 +106,7 @@
         "type": "backend-shared-utils",
         "pattern": [
           "server/shared/utils.{js,ts}",
+          "server/shared/cloudcli-state.ts",
           "server/shared/frontmatter.ts",
           "server/shared/claude-cli-path.ts",
           "server/shared/image-attachments.ts",

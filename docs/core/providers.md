@@ -677,3 +677,7 @@ Claude、Codex 的全历史缓存按归一化结果的序列化大小、字符�
 `nexus-devflow task` 的 `cloudcli` executor 只保存令牌环境变量的名称，不保存令牌；
 `executorEnvDeny` 非空时拒绝派发，因为客户端的剔除操作不能约束服务端环境。
 任务定义、工作树、自验、审计、独立验证和验收由 nexus-kit 管理，执行成功不能代替任务验收。
+
+### Antigravity 并行沙箱与严格续跑溯源
+
+Antigravity 项目级 MCP 读写 `.agents/mcp_config.json`，远端使用 `serverUrl`（Streamable HTTP）并在同名更新时保留未由界面托管的原生策略字段；子进程启动环境剥离残留 `SSH_*` 与 `DISPLAY`。启用 `CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX=1` 时，普通模式以 `agy acp --sandbox` 运行，仅允许交互聊天 WebSocket 显式选择或经服务端 `antigravity_turn_provenance` 表严格核验的原无限制轮次启用 `--dangerously-skip-permissions`；回合失败收尾只读解析原生会话库 `CortexStepErrorMessage` 机器码无序集合，将一致的配额或积分耗尽原因写入终态 `complete` 消息。

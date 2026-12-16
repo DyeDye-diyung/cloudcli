@@ -1154,6 +1154,9 @@
     "teamManagementTitle": "团队管理",
     "teamManagementDescription": "为团队提供多用户支持、基于角色的访问控制和共享项目。",
     "licensed": "采用 AGPL-3.0 许可证",
-    "proCta": "CloudCLI Pro 专享"
+    "proCta": "CloudCLI Pro 专享",
+    "customBuildBadge": "个人定制版",
+    "customBuildTitle": "个人维护定制版本（上游基线：{{repo}} v{{version}}）",
+    "customBuildDescription": "版本检测指向 iazrael/cloudcli 正式发布渠道。网页一键更新已禁用以保护官方全局 npm 实例与本地定制分支；跟进新版本请运行下方本地隔离升级入口（遇到源码冲突时保留工作区并交由人工或 Agent 合并验证）："
   }
 }

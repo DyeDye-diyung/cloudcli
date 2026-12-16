@@ -8,10 +8,13 @@ import { isValidReplaySeq, isValidStreamEpoch } from '../../../../shared/protoco
 import { sessionsDb } from '@/modules/database/index.js';
 import {
   MAX_CONCURRENT_SIDE_QUESTIONS_PER_SESSION,
+  parseStrictAntigravityResumeTarget,
   providerCapabilitiesService,
   providerModelsService,
+  revokeAntigravityUnrestrictedProvenance,
   sessionsService,
   sideQuestionsService,
+  verifyAntigravityStrictProvenance,
 } from '@/modules/providers/index.js';
 import { chatRunRegistry } from '@/modules/websocket/services/chat-run-registry.service.js';
 import { connectedClients, WS_OPEN_STATE } from '@/modules/websocket/services/websocket-state.service.js';
@@ -128,6 +131,9 @@ const CLIENT_RESERVED_RUNTIME_OPTIONS = new Set([
   'taskContinuationContext',
   'taskContinuationLifecycle',
   'taskContinuationTarget',
+  'strictAntigravityResume',
+  'strictVerifiedUnrestricted',
+  'interactiveWebSocketTurn',
 ]);
 
 
@@ -522,7 +528,70 @@ async function handleChatSend(
     return;
   }
 
-  await dispatchRun(ws, userId, resolved.sessionId, resolved.session, data, dependencies);
+  if (!Object.hasOwn(data, 'strictAntigravityResume')) {
+    await dispatchRun(ws, userId, resolved.sessionId, resolved.session, data, dependencies);
+    return;
+  }
+
+  const { sessionId, session, provider } = resolved;
+  const strict = parseStrictAntigravityResumeTarget(data.strictAntigravityResume);
+  const options = readObjectRecord(data.options) ?? {};
+  if (provider !== 'antigravity' || process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX !== '1') {
+    sendProtocolError(ws, 'STRICT_RESUME_UNAVAILABLE', 'Strict Antigravity resume is unavailable.', sessionId);
+    return;
+  }
+  const allowedPermissionModes = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
+  const requestedPermissionMode = typeof options.permissionMode === 'string' ? options.permissionMode : '';
+  if (
+    !strict
+    || !/^[0-9a-f]{32}$/.test(strict.requestId)
+    || !UUID_PATTERN.test(strict.nativeId)
+    || strict.nativeId !== session.provider_session_id
+    || strict.projectPath !== session.project_path
+    || !path.isAbsolute(strict.projectPath)
+    || typeof options.model !== 'string'
+    || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(options.model)
+    || typeof options.effort !== 'string'
+    || !['low', 'medium', 'high', 'xhigh', 'max'].includes(options.effort)
+    || strict.nativeModel !== `${options.model}-${options.effort}`
+    || !allowedPermissionModes.includes(requestedPermissionMode)
+    || (strict.permissionMode !== undefined && strict.permissionMode !== requestedPermissionMode)
+    || (requestedPermissionMode === 'bypassPermissions' && strict.permissionMode !== 'bypassPermissions')
+    || options.model !== session.model
+    || options.effort !== session.effort
+    || requestedPermissionMode !== session.permission_mode
+    || session.isArchived
+    || !verifyAntigravityStrictProvenance(sessionId, strict, requestedPermissionMode)
+    || typeof data.content !== 'string'
+    || !data.content.endsWith(`[CloudCLIAutoResume:${strict.requestId}]`)
+    || dependencies.runtime.isBackgroundWorkPending(sessionId)
+  ) {
+    sendProtocolError(ws, 'STRICT_RESUME_TARGET_CHANGED', 'Strict Antigravity resume target changed.', sessionId);
+    return;
+  }
+  const exactOptions = {
+    model: options.model,
+    effort: options.effort,
+    permissionMode: requestedPermissionMode,
+  };
+  await dispatchRun(
+    ws,
+    userId,
+    sessionId,
+    session,
+    { ...data, options: exactOptions },
+    dependencies,
+    { strictAntigravityResume: strict },
+    (run) => {
+      sendJson(ws, {
+        kind: 'strict_resume_accepted',
+        sessionId,
+        runId: run.runId,
+        nativeId: strict.nativeId,
+        requestId: strict.requestId,
+      });
+    },
+  );
 }
 
 type ResolvedSendTarget = {
@@ -632,8 +701,18 @@ async function dispatchRun(
   if (typeof clientOptions.effort === 'string' && clientOptions.effort.trim()) {
     providerModelsService.setSessionEffort(provider, sessionId, clientOptions.effort);
   }
-  if (typeof clientOptions.permissionMode === 'string' && clientOptions.permissionMode.trim()) {
-    sessionsDb.setSessionPermissionMode(sessionId, clientOptions.permissionMode.trim());
+  const rawPermissionMode = typeof clientOptions.permissionMode === 'string' && clientOptions.permissionMode.trim()
+    ? clientOptions.permissionMode.trim()
+    : null;
+  if (rawPermissionMode) {
+    sessionsDb.setSessionPermissionMode(sessionId, rawPermissionMode);
+  }
+  if (
+    provider === 'antigravity'
+    && !extraRuntimeOptions.strictAntigravityResume
+    && (rawPermissionMode ?? 'default') !== 'bypassPermissions'
+  ) {
+    revokeAntigravityUnrestrictedProvenance(sessionId);
   }
 
   const attachmentCandidates = [
@@ -655,6 +734,7 @@ async function dispatchRun(
   const runtimeOptions: AnyRecord = {
     ...clientOptions,
     ...extraRuntimeOptions,
+    interactiveWebSocketTurn: Boolean(ws && connectedClients.has(ws) && !extraRuntimeOptions.strictAntigravityResume),
     // Attachments are re-validated server-side: only direct children of the
     // global upload store may reach provider runtimes or their file tools.
     attachments: uniqueAttachments,
@@ -1057,29 +1137,47 @@ function handleChatSubscribe(
     // A new page loads completed turns through paginated REST history. Replaying
     // the entire session would resurrect rows outside that page at its tail.
     // Existing cursors still catch up across turns, including transient output.
-    const activeRun = isProcessing ? chatRunRegistry.getRun(sessionId) : undefined;
+    const expectedRunId = typeof (target as AnyRecord).expectedRunId === 'string'
+      && ((target as AnyRecord).expectedRunId as string).trim()
+      ? ((target as AnyRecord).expectedRunId as string).trim()
+      : undefined;
+    const currentSlotRun = chatRunRegistry.getRun(sessionId);
+    const matchedExpectedRun = expectedRunId
+      && currentSlotRun?.runId === expectedRunId
+      && (((target as AnyRecord).replayScope === 'current_run' && epoch === undefined && lastSeq === 0)
+        || (epoch !== undefined && lastSeq > 0))
+      ? currentSlotRun
+      : undefined;
+    const activeRun = matchedExpectedRun ?? (isProcessing ? currentSlotRun : undefined);
+    const replayThisRun = isProcessing || Boolean(matchedExpectedRun);
     const replayAfterSeq = (target as AnyRecord).replayScope === 'current_run'
-      && epoch === undefined && lastSeq === 0 && isProcessing
+      && epoch === undefined && lastSeq === 0 && replayThisRun
       ? activeRun?.replayAfterSeq
       : undefined;
     let replay = chatRunRegistry.replayEvents(sessionId, replayAfterSeq ?? lastSeq);
     const changedEpoch = epoch !== undefined && epoch !== replay.streamEpoch;
     if (changedEpoch) replay = chatRunRegistry.replayEvents(sessionId, 0);
+    const effectiveLastSeq = matchedExpectedRun && !isProcessing
+      ? (matchedExpectedRun.completedLastSeq ?? replay.lastSeq)
+      : replay.lastSeq;
+    const replayFrames = matchedExpectedRun && !isProcessing
+      ? replay.events.filter((event) => typeof event.seq === 'number' && event.seq <= effectiveLastSeq)
+      : replay.events;
 
     sendJson(ws, {
       kind: 'chat_subscribed',
       sessionId,
       isProcessing,
-      lastSeq: replay.lastSeq,
+      lastSeq: effectiveLastSeq,
       streamEpoch: replay.streamEpoch,
-      replayFromSeq: isProcessing ? Math.max(replay.replayFromSeq, (replayAfterSeq ?? 0) + 1) : replay.lastSeq + 1,
+      replayFromSeq: replayThisRun ? Math.max(replay.replayFromSeq, (replayAfterSeq ?? 0) + 1) : effectiveLastSeq + 1,
       ...(replayAfterSeq !== undefined ? { replayAfterSeq } : {}),
       ...(activeRun ? {
         activeRunId: activeRun.runId,
         ...(activeRun.baseRowId !== undefined ? { activeRunBaseRowId: activeRun.baseRowId } : {}),
         replayCompleteForCurrentRun: activeRun.channel.lastDroppedSeq <= activeRun.replayAfterSeq,
       } : {}),
-      stale: changedEpoch || replay.stale || (!isProcessing && lastSeq < replay.lastSeq),
+      stale: changedEpoch || replay.stale || (!replayThisRun && lastSeq < effectiveLastSeq),
       pendingPermissions,
       ...(approvalNoteStatuses.length > 0 ? { approvalNoteStatuses } : {}),
       backgroundTasks,
@@ -1089,12 +1187,11 @@ function handleChatSubscribe(
       timestamp: new Date().toISOString(),
     });
 
-    // Replay only for RUNNING runs, strictly after the ack. Completed runs
-    // are fully persisted to the provider transcript and served over REST —
-    // replaying them (e.g. after a page reload where the client's lastSeq is
-    // 0) would duplicate messages the history fetch already returned.
-    if (isProcessing) {
-      for (const event of replay.events) {
+    // Replay only for RUNNING runs (or an explicitly addressed recent runId),
+    // strictly after the ack. Completed runs are served over REST on normal
+    // page loads so client lastSeq=0 refreshes never duplicate history rows.
+    if (replayThisRun) {
+      for (const event of replayFrames) {
         sendJson(ws, event);
       }
     }

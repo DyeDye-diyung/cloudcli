@@ -11,7 +11,10 @@ export function createSystemRouter(
   router.post('/update', async (_request, response, next) => {
     try {
       const result = await systemUpdateService.updateSystem();
-      response.status(result.success ? 200 : 500).json(result);
+      const status = result.success
+        ? 200
+        : ('statusCode' in result && typeof result.statusCode === 'number' ? result.statusCode : 500);
+      response.status(status).json(result);
     } catch (error) {
       next(error);
     }

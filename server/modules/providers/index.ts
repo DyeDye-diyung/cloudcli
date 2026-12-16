@@ -65,6 +65,17 @@ export { shutdownZCodeRuntime } from './list/zcode/index.js';
 // read-only allowlist for workspace-external Antigravity plan documents.
 export { getAntigravityBrainRoots } from './list/antigravity/index.js';
 export { closeAntigravityAcpSessions } from './list/antigravity/index.js';
+// Antigravity turn-provenance helpers: used by Websocket chat send validation
+// and Provider active-model / permission-mode routes for strict quota resume.
+export {
+  parseStrictAntigravityResumeTarget,
+  readAntigravityRecentTurnProvenance,
+  readAntigravityTurnProvenance,
+  revokeAntigravityUnrestrictedProvenance,
+  verifyAntigravityStrictProvenance,
+  type AntigravityTurnProvenance,
+  type StrictAntigravityResumeTarget,
+} from './list/antigravity/index.js';
 
 // getClaudeExternalReadOnlyRoots: used by the File Tree composition root as
 // the read-only allowlist for Claude project artifacts referenced from chat.

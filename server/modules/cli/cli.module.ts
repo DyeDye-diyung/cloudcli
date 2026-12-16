@@ -6,7 +6,7 @@ import path from 'node:path';
 import spawn from 'cross-spawn';
 
 import type { CliApplication, CliPackageMetadata } from '@/shared/types.js';
-import { findApplicationRoot, getModuleDirectory } from '@/shared/utils.js';
+import { cloudcliStatePath, findApplicationRoot, getModuleDirectory } from '@/shared/utils.js';
 
 import { createCliService } from './cli.service.js';
 import { createSandboxCommandService } from './sandbox.service.js';
@@ -62,7 +62,7 @@ export function createCliApplication(): CliApplication {
 
   return createCliService({
     applicationRoot,
-    defaultDatabasePath: path.join(homeDirectory, '.cloudcli', 'auth.db'),
+    defaultDatabasePath: cloudcliStatePath('auth.db'),
     homeDirectory,
     packageMetadata,
     environment: process.env,
@@ -79,7 +79,9 @@ export function createCliApplication(): CliApplication {
       ).trim();
     },
     updateGlobalPackage: () => {
-      execSync('npm update -g @cloudcli-ai/cloudcli', { stdio: 'inherit' });
+      throw new Error(
+        'Global npm update is disabled for this custom-maintained fork build. Use the local staged upgrade script instead.',
+      );
     },
     startServer: async () => {
       // The server executable is an entrypoint rather than a feature module,

@@ -215,3 +215,7 @@ HTML、PDF 导出通过 assets API 顺序读取引用的资源并内嵌 data URL
 聊天正文的图片地址识别共用 `isImageReference`，仅判断明确图片扩展名及可用的地址形式，不读取文件；本地权限仍由图片签名入口校验。
 
 聊天 Markdown 的本地文件、目录链接由聊天模块私有的 `usePathExists` 挂载时经 file-tree 批量存在性接口探测（转录已虚拟化，挂载行即贴近视口）；明确不存在或不可读的判定渲染为不可点的普通文字，其余保持可点。探测只缓存成功结果，失败结果不缓存，账号切换使缓存失效。
+
+## 定制构建版本检测与本地升级提示
+
+`useVersionCheck` 继续跟踪 `GITHUB_REPO_OWNER/GITHUB_REPO_NAME`（`iazrael/cloudcli`）最新发布标签并与 `APP_VERSION` 比较，同时读取 `/health` 的 `customBuild` 标记。当 `customBuild` 为真时，关于页与版本升级弹窗展示「个人定制版」标识及本地隔离升级脚本命令，不渲染会触发全局 `@cloudcli-ai/cloudcli` 覆盖安装的「立即更新」按钮。

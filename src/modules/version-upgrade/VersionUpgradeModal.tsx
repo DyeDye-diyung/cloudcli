@@ -4,8 +4,9 @@ import remarkGfm from "remark-gfm";
 import { useTranslation } from "react-i18next";
 
 import { api } from "@/shared/api";
-import type { ReleaseInfo,InstallMode } from "@/shared/types";
-import { copyTextToClipboard,IS_PLATFORM } from "@/shared/utils";
+import { CUSTOM_FORK_UPGRADE_COMMAND, GITHUB_REPO_NAME, GITHUB_REPO_OWNER, IS_CUSTOM_FORK_BUILD } from "@/shared/constants";
+import type { ReleaseInfo, InstallMode } from "@/shared/types";
+import { copyTextToClipboard, IS_PLATFORM } from "@/shared/utils";
 
 type VersionUpgradeModalProps = {
     isOpen: boolean;
@@ -14,6 +15,8 @@ type VersionUpgradeModalProps = {
     currentVersion: string;
     latestVersion: string | null;
     installMode: InstallMode;
+    /** True when running a custom-maintained fork build whose upgrades go through the local staged script. */
+    customBuild?: boolean;
     /** Whether the version check found a release newer than the running one. Drives whether the upgrade flow renders at all. */
     updateAvailable: boolean;
 };
@@ -28,17 +31,22 @@ export function VersionUpgradeModal({
     currentVersion,
     latestVersion,
     installMode,
+    customBuild = IS_CUSTOM_FORK_BUILD,
     updateAvailable
 }: VersionUpgradeModalProps) {
     const { t } = useTranslation('common');
     // The modal also opens as a plain "what version am I on" viewer from the
     // sidebar footer, so everything upgrade-specific keys off this.
     const hasUpdate = updateAvailable && Boolean(latestVersion);
-    const upgradeCommand = installMode === 'npm'
-        ? t('versionUpdate.npmUpgradeCommand')
-        : IS_PLATFORM
-            ? 'npm run update:platform'
-            : 'git checkout main && git pull && npm install';
+    const isCustomMaintained = customBuild && !IS_PLATFORM;
+    const targetTag = latestVersion ? `v${latestVersion.replace(/^v/, '')}` : `v${currentVersion.replace(/^v/, '')}`;
+    const upgradeCommand = isCustomMaintained
+        ? `${CUSTOM_FORK_UPGRADE_COMMAND} --tag ${targetTag}`
+        : installMode === 'npm'
+            ? t('versionUpdate.npmUpgradeCommand')
+            : IS_PLATFORM
+                ? 'npm run update:platform'
+                : 'git checkout main && git pull && npm install';
     const [isUpdating, setIsUpdating] = useState(false);
     const [updateOutput, setUpdateOutput] = useState('');
     const [updateError, setUpdateError] = useState('');
@@ -177,7 +185,14 @@ export function VersionUpgradeModal({
                 <div className="space-y-3">
                     <div className="flex items-center justify-between rounded-lg bg-gray-50 p-3 dark:bg-gray-700/50">
                         <span className="text-sm font-medium text-gray-700 dark:text-gray-300">{t('versionUpdate.currentVersion')}</span>
-                        <span className="font-mono text-sm text-gray-900 dark:text-white">{currentVersion}</span>
+                        <div className="flex items-center gap-2">
+                            <span className="font-mono text-sm text-gray-900 dark:text-white">{currentVersion}</span>
+                            {isCustomMaintained && (
+                                <span className="rounded-full border border-amber-300/70 bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-800 dark:border-amber-700/60 dark:bg-amber-900/30 dark:text-amber-200">
+                                    {t('versionUpdate.customBuildBadge')}
+                                </span>
+                            )}
+                        </div>
                     </div>
                     <div className={hasUpdate
                         ? 'flex items-center justify-between rounded-lg border border-blue-200 bg-blue-50 p-3 dark:border-blue-700 dark:bg-blue-900/20'
@@ -250,16 +265,22 @@ export function VersionUpgradeModal({
                 )}
 
                 {/* Upgrade Instructions */}
-                {hasUpdate && !isUpdating && !updateOutput && (
+                {(hasUpdate || isCustomMaintained) && !isUpdating && !updateOutput && (
                     <div className="space-y-3">
-                        <h3 className="text-sm font-medium text-gray-900 dark:text-white">{t('versionUpdate.manualUpgrade')}</h3>
+                        <h3 className="text-sm font-medium text-gray-900 dark:text-white">
+                            {isCustomMaintained
+                                ? t('versionUpdate.customUpgradeTitle')
+                                : t('versionUpdate.manualUpgrade')}
+                        </h3>
                         <div className="rounded-lg border bg-gray-100 p-3 dark:bg-gray-800">
                             <code className="font-mono text-sm text-gray-800 dark:text-gray-200">
                                 {upgradeCommand}
                             </code>
                         </div>
                         <p className="text-xs text-gray-600 dark:text-gray-400">
-                            {t('versionUpdate.manualUpgradeHint')}
+                            {isCustomMaintained
+                                ? t('versionUpdate.customUpgradeHint', { repo: `${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}` })
+                                : t('versionUpdate.manualUpgradeHint')}
                         </p>
                     </div>
                 )}
@@ -272,7 +293,7 @@ export function VersionUpgradeModal({
                     >
                         {updateOutput || !hasUpdate ? t('versionUpdate.buttons.close') : t('versionUpdate.buttons.later')}
                     </button>
-                    {hasUpdate && !updateOutput && (
+                    {(hasUpdate || isCustomMaintained) && !updateOutput && (
                         <>
                             <button
                                 onClick={() => copyTextToClipboard(upgradeCommand)}
@@ -280,20 +301,22 @@ export function VersionUpgradeModal({
                             >
                                 {t('versionUpdate.buttons.copyCommand')}
                             </button>
-                            <button
-                                onClick={handleUpdateNow}
-                                disabled={isUpdating}
-                                className="flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-blue-400"
-                            >
-                                {isUpdating ? (
-                                    <>
-                                        <div className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
-                                        {t('versionUpdate.buttons.updating')}
-                                    </>
-                                ) : (
-                                    t('versionUpdate.buttons.updateNow')
-                                )}
-                            </button>
+                            {hasUpdate && !isCustomMaintained && (
+                                <button
+                                    onClick={handleUpdateNow}
+                                    disabled={isUpdating}
+                                    className="flex flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-blue-400"
+                                >
+                                    {isUpdating ? (
+                                        <>
+                                            <div className="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent" />
+                                            {t('versionUpdate.buttons.updating')}
+                                        </>
+                                    ) : (
+                                        t('versionUpdate.buttons.updateNow')
+                                    )}
+                                </button>
+                            )}
                         </>
                     )}
                 </div>

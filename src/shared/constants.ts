@@ -64,6 +64,19 @@ export const GITHUB_REPO_NAME = 'cloudcli';
 /** Web URL of the repository above, for links that want the whole repo. */
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`;
 
+/**
+ * Marks builds produced from a personal custom-maintained branch rather than stock
+ * global npm or unmodified upstream `main`. Used by version checks and upgrade UI
+ * to disable in-app `npm install -g @cloudcli-ai/cloudcli@latest` self-overwrites.
+ */
+export const IS_CUSTOM_FORK_BUILD = true;
+
+/**
+ * Reusable local staged upgrade command template shown in the upgrade modal and About tab
+ * for custom-maintained fork deployments.
+ */
+export const CUSTOM_FORK_UPGRADE_COMMAND = 'bash deploy/upgrade-fork.sh';
+
 // ---------------------------
 
 //----------------- SETTINGS NAVIGATION ------------

@@ -5,12 +5,14 @@ import os from 'os';
 
 import { spawn } from 'cross-spawn';
 
+import { cloudcliStatePath } from '@/shared/utils.js';
+
 import {
   createPluginGitError, createPluginGitSpawnError, getPluginGitSpawnOptions, stopPluginGitOnServerExit,
 } from './plugin-git.service.js';
 
-const PLUGINS_DIR = path.join(os.homedir(), '.cloudcli', 'plugins');
-const PLUGINS_CONFIG_PATH = path.join(os.homedir(), '.cloudcli', 'plugins.json');
+const PLUGINS_DIR = cloudcliStatePath('plugins');
+const PLUGINS_CONFIG_PATH = cloudcliStatePath('plugins.json');
 const LEGACY_PLUGINS_DIR = path.join(os.homedir(), '.claude-code-ui', 'plugins');
 const LEGACY_PLUGINS_CONFIG_PATH = path.join(os.homedir(), '.claude-code-ui', 'plugins.json');
 
@@ -23,7 +25,7 @@ let legacyMigrationDone = false;
  * broken legacy tree never blocks plugin scanning.
  */
 export function migrateLegacyPluginPaths(options = {}) {
-  if (legacyMigrationDone && !options.force) return;
+  if (process.env.CLOUDCLI_STATE_DIR || (legacyMigrationDone && !options.force)) return;
   legacyMigrationDone = true;
   const fromDir = options.fromDir || LEGACY_PLUGINS_DIR;
   const fromConfig = options.fromConfig || LEGACY_PLUGINS_CONFIG_PATH;

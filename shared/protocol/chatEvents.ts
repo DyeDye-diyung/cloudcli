@@ -67,6 +67,7 @@ export type GatewayEventKind =
   | 'queued_message_dispatched'
   | 'scheduled_messages_changed'
   | 'side_question'
+  | 'strict_resume_accepted'
   | 'protocol_error';
 
 /**
@@ -664,6 +665,10 @@ export type NormalizedMessage = {
   rowid?: number;
   /** Live delivery progress for a note attached to a tool approval decision. */
   approvalNote?: ApprovalNoteStatus;
+  /** Structured failure reason code emitted on non-zero terminal `complete` frames. */
+  terminalCode?: string;
+  /** Provider-native user step index associated with `terminalCode` on `complete` frames. */
+  terminalNativeStep?: number;
 };
 
 //----------------- APPROVAL NOTE TYPES ------------

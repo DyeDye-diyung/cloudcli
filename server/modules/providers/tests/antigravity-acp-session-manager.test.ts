@@ -327,3 +327,62 @@ test('print-root conversations resume over ACP now that the store is shared', as
     await manager.destroyAll();
   }
 });
+
+test('sandbox enforcement passes --sandbox and only permits authorized unrestricted sessions', async () => {
+  const manager = buildManager('load-ok');
+  fs.writeFileSync(framesLog, '');
+  const conversations = path.join(fakeHome, '.gemini', 'antigravity-cli', 'conversations');
+  fs.mkdirSync(conversations, { recursive: true });
+  fs.writeFileSync(path.join(conversations, 'strict-bypass.db'), 'stub conversation');
+  process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX = '1';
+  try {
+    await assert.rejects(
+      manager.acquire('unverified-bypass', { cwd: stubDir, skipPermissions: true }),
+      /bypass permissions is disabled/,
+    );
+    await assert.rejects(
+      manager.acquire('strict-without-resume-id', {
+        cwd: stubDir,
+        skipPermissions: true,
+        strictResume: true,
+        strictVerifiedUnrestricted: true,
+      }),
+      /bypass permissions is disabled/,
+    );
+
+    const sandboxed = await manager.acquire('sandbox-normal', { cwd: stubDir });
+    assert.equal(sandboxed.skipPermissions, false);
+
+    const interactive = await manager.acquire('interactive-bypass', {
+      cwd: stubDir,
+      skipPermissions: true,
+      interactiveUnrestricted: true,
+    });
+    assert.equal(interactive.skipPermissions, true);
+
+    const strictResumed = await manager.acquire('strict-bypass-app', {
+      cwd: stubDir,
+      resumeProviderSessionId: 'strict-bypass',
+      skipPermissions: true,
+      strictResume: true,
+      strictVerifiedUnrestricted: true,
+    });
+    assert.equal(strictResumed.skipPermissions, true);
+
+    const spawnFrames = fs.readFileSync(framesLog, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .filter((entry) => entry.method === 'initialize' && Array.isArray(entry.argv));
+    assert.equal(spawnFrames.length, 3);
+    assert.ok(spawnFrames[0].argv.includes('--sandbox'));
+    assert.ok(!spawnFrames[0].argv.includes('--dangerously-skip-permissions'));
+    assert.ok(spawnFrames[1].argv.includes('--dangerously-skip-permissions'));
+    assert.ok(!spawnFrames[1].argv.includes('--sandbox'));
+    assert.ok(spawnFrames[2].argv.includes('--dangerously-skip-permissions'));
+    assert.ok(!spawnFrames[2].argv.includes('--sandbox'));
+  } finally {
+    delete process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX;
+    await manager.destroyAll();
+  }
+});

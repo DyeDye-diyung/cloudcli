@@ -1166,7 +1166,10 @@
     "teamManagementTitle": "Team Management",
     "teamManagementDescription": "Multiple users, role-based access, and shared projects for your team.",
     "licensed": "Licensed under AGPL-3.0",
-    "proCta": "Available with CloudCLI Pro"
+    "proCta": "Available with CloudCLI Pro",
+    "customBuildBadge": "Custom Build",
+    "customBuildTitle": "Personal Custom-Maintained Build (Upstream baseline: {{repo}} v{{version}})",
+    "customBuildDescription": "Release checks track official iazrael/cloudcli tags. In-app self-update is disabled to protect global npm installations and custom branch changes. Upgrade safely via the local staged script below (any Git merge conflicts halt cleanly for operator or Agent resolution):"
   },
   "tasks": {
     "checking": "Checking TaskMaster installation...",

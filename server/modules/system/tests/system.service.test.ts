@@ -116,3 +116,23 @@ test('process startup errors retain their message for the existing API contract'
     error: 'spawn sh failed',
   });
 });
+
+test('custom fork builds refuse in-app self-update without running shell commands', async () => {
+  const calls: unknown[][] = [];
+  const service = createSystemUpdateService(createDependencies({
+    installMode: 'npm',
+    customBuild: true,
+    runShellCommand: async (...args) => {
+      calls.push(args);
+      return { exitCode: 0, output: 'unexpected', errorOutput: '' };
+    },
+  }));
+
+  const result = await service.updateSystem();
+
+  assert.equal(calls.length, 0);
+  assert.equal(result.success, false);
+  assert.equal('statusCode' in result ? result.statusCode : undefined, 403);
+  assert.equal('customBuild' in result ? result.customBuild : undefined, true);
+  assert.match(result.error ?? '', /In-app self-update is disabled/);
+});

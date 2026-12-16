@@ -82,6 +82,14 @@ import { AntigravityAcpSessionManager } from './antigravity-acp-session-manager.
 import { AntigravityAcpTranslator } from './antigravity-acp-translator.js';
 import { antigravityAcpCards, formatQuestionAnswers } from './antigravity-acp-bridge.js';
 import { ANTIGRAVITY_QUESTION_TOOL as QUESTION_TOOL_NAME } from './antigravity-question.js';
+import {
+  inspectAntigravityNativeTurnFailure,
+  parseStrictAntigravityResumeTarget,
+  readNativeUserStep,
+  recordAntigravityTurnProvenance,
+  verifyAntigravityStrictProvenance,
+  verifyStrictResumeHead,
+} from './antigravity-turn-provenance.js';
 
 /** The live `tool_result` carrying an agent's final report back to its `Agent` card. */
 function createAgentReportResult(sessionId: string | null, toolId: string, report: string): NormalizedMessage {
@@ -396,7 +404,8 @@ export function classifyBufferedReplay(
  * `CLOUDCLI_ANTIGRAVITY_ACP=0` falls back to the print path below (kept as
  * the untouched fallback; docs/design/agyACP运行时.md 灰度开关).
  */
-const isAcpRuntimeEnabled = (): boolean => process.env.CLOUDCLI_ANTIGRAVITY_ACP !== '0';
+const isAcpRuntimeEnabled = (): boolean => process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
+  || process.env.CLOUDCLI_ANTIGRAVITY_ACP !== '0';
 
 /**
  * The resident ACP session manager. One instance serves every session; the
@@ -1553,6 +1562,9 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
     let finishAgentTails: (() => Promise<void>) | undefined;
     let stopAbortedOutput: (() => Promise<void>) | undefined;
     let cleanupApprovalNotes: ((reason: 'cancelled' | 'ended') => void) | undefined;
+    let syncTurnProvenance: (() => void) | undefined;
+    let resolveTurnFailureMetadata: (() => Promise<{ terminalCode?: string; terminalNativeStep?: number }>) | undefined;
+    let provenanceProbeTimer: NodeJS.Timeout | undefined;
     let capturedSessionId = sessionId ?? null;
     const finishAborted = async () => {
       clearWatchdog();
@@ -1574,13 +1586,49 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
     };
 
     try {
+      const hasStrictResumeOption = options.strictAntigravityResume !== undefined && options.strictAntigravityResume !== null;
+      const strictResume = hasStrictResumeOption
+        ? parseStrictAntigravityResumeTarget(options.strictAntigravityResume)
+        : null;
+      if (hasStrictResumeOption && !strictResume) {
+        throw new Error('Strict Antigravity resume payload invalid');
+      }
+      if (strictResume && !verifyAntigravityStrictProvenance(sessionId, strictResume, permissionMode)) {
+        throw new Error('Strict Antigravity resume provenance rejected');
+      }
       const handle = await manager.acquire(sessionKey, {
         cwd,
         resumeProviderSessionId: providerSessionId,
         skipPermissions: permissionMode === 'bypassPermissions',
+        // A scheduler or Agent API run can inherit bypass as its default.
+        // Interactive WebSocket turns opt in directly; strict resume uses
+        // independent server-recorded turn provenance instead.
+        interactiveUnrestricted: !strictResume
+          && options.permissionMode === 'bypassPermissions'
+          && options.interactiveWebSocketTurn === true,
+        strictResume: Boolean(strictResume),
+        strictVerifiedUnrestricted: Boolean(
+          strictResume
+            && permissionMode === 'bypassPermissions'
+            && verifyAntigravityStrictProvenance(sessionId, strictResume, 'bypassPermissions'),
+        ),
       });
       release = () => manager.release(sessionKey, handle);
       capturedSessionId = handle.sessionId;
+      if (
+        strictResume
+        && (
+          providerSessionId !== strictResume.nativeId
+          || handle.sessionId !== strictResume.nativeId
+          || cwd !== strictResume.projectPath
+          || !['default', 'acceptEdits', 'plan', 'bypassPermissions'].includes(permissionMode)
+          || (strictResume.permissionMode !== undefined && strictResume.permissionMode !== permissionMode)
+          || (permissionMode === 'bypassPermissions' && strictResume.permissionMode !== 'bypassPermissions')
+          || Boolean(handle.skipPermissions) !== (permissionMode === 'bypassPermissions')
+        )
+      ) {
+        throw new Error('Strict Antigravity resume native target changed');
+      }
 
       // agy's session/load replays the whole conversation history as live
       // session/update frames (probes: dozens of tool frames plus every old
@@ -1625,7 +1673,7 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       // effort as an id suffix. A catalog lookup failure degrades to raw ids.
       const model = readOptionalString(options.model);
       const effort = readOptionalString(options.effort);
-      const catalog = model ? await new Promise<Awaited<ReturnType<ProviderRuntimeContext['getProviderModels']>> | null>((resolve) => {
+      const catalog = model && !strictResume ? await new Promise<Awaited<ReturnType<ProviderRuntimeContext['getProviderModels']>> | null>((resolve) => {
         const onAbort = () => resolve(null);
         cancellation.signal.addEventListener('abort', onAbort, { once: true });
         void context.getProviderModels().then(resolve, () => resolve(null)).finally(() => {
@@ -1666,7 +1714,15 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       // combination keeps the engine's current model. The real-engine
       // acceptance pass verifies the switch actually takes effect.
       let modelChangedForTurn = false;
-      if (modelArgs.model) {
+      if (strictResume) {
+        if (!handle.availableModelIds.includes(strictResume.nativeModel)) {
+          throw new Error('Strict Antigravity resume exact model unavailable');
+        }
+        const previousModel = handle.currentModelId;
+        await handle.client.request('session/set_model', { sessionId: handle.sessionId, modelId: strictResume.nativeModel });
+        handle.currentModelId = strictResume.nativeModel;
+        modelChangedForTurn = previousModel !== strictResume.nativeModel;
+      } else if (modelArgs.model) {
         const candidates = [
           modelArgs.effort ? `${modelArgs.model}-${modelArgs.effort}` : null,
           modelArgs.model,
@@ -2121,6 +2177,7 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         const params = readObjectRecord(notification.params);
         if (params?.sessionId !== handle.sessionId) return;
         touchWatchdog();
+        syncTurnProvenance?.();
         const update = readObjectRecord(params.update);
         const updateKind = readOptionalString(update?.sessionUpdate);
         const toolCallId = readOptionalString(update?.toolCallId);
@@ -2458,8 +2515,75 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       // from here on, an unbound receipt can only be this run's own spawn.
       await seedBoundSpawnIds();
       cancellation.signal.throwIfAborted();
+      if (strictResume) {
+        verifyStrictResumeHead(strictResume, sessionId, permissionMode);
+      }
+      const prePromptNativeStep = sessionId ? readNativeUserStep(handle.sessionId) : null;
+      let recordedProvenanceStep: number | null = null;
+      syncTurnProvenance = () => {
+        if (!sessionId) return;
+        const currentStep = readNativeUserStep(handle.sessionId);
+        if (currentStep === null) return;
+        if (prePromptNativeStep !== null && currentStep <= prePromptNativeStep) return;
+        if (recordedProvenanceStep === currentStep) return;
+        recordedProvenanceStep = currentStep;
+        recordAntigravityTurnProvenance({
+          sessionId,
+          nativeId: handle.sessionId,
+          projectPath: cwd,
+          nativeStep: currentStep,
+          nativeModel: handle.currentModelId,
+          permissionMode,
+          skipPermissions: Boolean(handle.skipPermissions),
+        });
+      };
+      resolveTurnFailureMetadata = async () => {
+        if (watchdogExpired || cancellation.signal.aborted || !sessionId || !handle?.sessionId) {
+          return {};
+        }
+        let latest: { settled: boolean; terminalCode: string | null; nativeStep: number | null } = {
+          settled: false,
+          terminalCode: null,
+          nativeStep: null,
+        };
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          if (cancellation.signal.aborted) return {};
+          syncTurnProvenance?.();
+          latest = inspectAntigravityNativeTurnFailure(handle.sessionId, prePromptNativeStep);
+          if (latest.nativeStep !== null && sessionId && recordedProvenanceStep !== latest.nativeStep) {
+            recordedProvenanceStep = latest.nativeStep;
+            recordAntigravityTurnProvenance({
+              sessionId,
+              nativeId: handle.sessionId,
+              projectPath: cwd,
+              nativeStep: latest.nativeStep,
+              nativeModel: handle.currentModelId,
+              permissionMode,
+              skipPermissions: Boolean(handle.skipPermissions),
+            });
+          }
+          if (latest.settled) break;
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 45);
+            timer.unref?.();
+          });
+        }
+        const resolvedStep = latest.nativeStep ?? recordedProvenanceStep;
+        if (latest.terminalCode && typeof resolvedStep === 'number' && Number.isSafeInteger(resolvedStep) && resolvedStep >= 0) {
+          return {
+            terminalCode: latest.terminalCode,
+            terminalNativeStep: resolvedStep,
+          };
+        }
+        return {};
+      };
       notes.markTurnLoopActive(true);
       let promptPromise = sendPrompt(promptWithAttachments);
+      provenanceProbeTimer = setTimeout(() => {
+        provenanceProbeTimer = undefined;
+        syncTurnProvenance?.();
+      }, 250);
+      provenanceProbeTimer.unref?.();
 
       type AcpRaceOutcome =
         | { ended: 'response'; result: unknown }
@@ -2486,7 +2610,13 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         cleanupApprovalNotes?.('ended');
         if (!completeSent) {
           completeSent = true;
-          writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: capturedSessionId, exitCode: 1 }));
+          const terminalMetadata = (await resolveTurnFailureMetadata?.()) ?? {};
+          writer.send(createCompleteMessage({
+            provider: PROVIDER,
+            sessionId: capturedSessionId,
+            exitCode: 1,
+            ...terminalMetadata,
+          }));
         }
         writer.send(createNormalizedMessage({
           id: generateMessageId(PROVIDER),
@@ -2777,6 +2907,8 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
           exitCode: 0,
         });
         if (resultUsage.used > 0) completeMsg.tokens = resultUsage.used;
+        // Report the active ACP model even when a mid-session model switch was rejected.
+        writer.setAntigravityNotificationContext?.(path.basename(cwd), handle.currentModelId);
         writer.send(completeMsg);
       }
 
@@ -2810,7 +2942,15 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       }));
       if (!completeSent) {
         completeSent = true;
-        writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: sessionId ?? null, exitCode: 1 }));
+        const terminalMetadata = !watchdogExpired
+          ? ((await resolveTurnFailureMetadata?.()) ?? {})
+          : {};
+        writer.send(createCompleteMessage({
+          provider: PROVIDER,
+          sessionId: sessionId ?? null,
+          exitCode: 1,
+          ...terminalMetadata,
+        }));
       }
       notifyRunFailed({
         userId: writer.userId != null ? String(writer.userId) : null,
@@ -2822,6 +2962,8 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       settled = true;
       throw error instanceof Error ? error : new Error(failure);
     } finally {
+      clearTimeout(provenanceProbeTimer);
+      syncTurnProvenance?.();
       cleanupApprovalNotes?.(cancellation.signal.aborted ? 'cancelled' : 'ended');
       settled = true;
       clearWatchdog();

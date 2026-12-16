@@ -128,6 +128,8 @@ type AcpSessionHandle = {
    * happen to quote the transcript tail).
    */
   continuity: 'resumed' | 'started' | 'reused';
+  /** True when this resident ACP process was spawned with `--dangerously-skip-permissions`. */
+  skipPermissions: boolean;
 };
 
 type AcpAcquireOptions = {
@@ -136,6 +138,12 @@ type AcpAcquireOptions = {
   resumeProviderSessionId?: string | null;
   /** Spawns with `--dangerously-skip-permissions` (bypass modes). */
   skipPermissions?: boolean;
+  /** True only when an interactive chat WebSocket turn explicitly opted into bypass mode. */
+  interactiveUnrestricted?: boolean;
+  /** True when invoked via strict automated quota resume. */
+  strictResume?: boolean;
+  /** True when server-recorded turn provenance confirmed unrestricted mode for strict resume. */
+  strictVerifiedUnrestricted?: boolean;
 };
 
 type AcpManagerEvents = {
@@ -180,7 +188,13 @@ export class AntigravityAcpSessionManager {
       throw new Error(`Antigravity session ${appSessionId} is busy with another turn`);
     }
 
+    const requireSandbox = process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1';
     const skipPermissions = options.skipPermissions === true;
+    const authorizedUnrestricted = (options.interactiveUnrestricted === true && options.strictResume !== true)
+      || (options.strictResume === true && options.strictVerifiedUnrestricted === true && Boolean(options.resumeProviderSessionId));
+    if (requireSandbox && skipPermissions && !authorizedUnrestricted) {
+      throw new Error('Antigravity bypass permissions is disabled on this instance.');
+    }
     const resumeId = existing?.handle?.sessionId ?? options.resumeProviderSessionId;
     if (existing && !existing.client.isClosed()) {
       const matching = existing.cwd === options.cwd && existing.skipPermissions === skipPermissions;
@@ -212,6 +226,7 @@ export class AntigravityAcpSessionManager {
 
       const spawnArgs = ['acp', '--add-dir', options.cwd];
       if (skipPermissions) spawnArgs.push('--dangerously-skip-permissions');
+      else if (requireSandbox) spawnArgs.push('--sandbox');
       const client = new AntigravityAcpClient({
         enginePath: this.enginePath,
         args: spawnArgs,
@@ -240,7 +255,7 @@ export class AntigravityAcpSessionManager {
         : await client.request('session/new', workspace));
       opening.signal.throwIfAborted();
       if (client.isClosed()) throw new Error('Antigravity ACP closed during setup');
-      session.handle = this.toHandle(client, payload, resumeId);
+      session.handle = this.toHandle(client, payload, resumeId, skipPermissions);
       this.trackBackgroundCommands(appSessionId, session, session.handle.sessionId);
       return session.handle;
     } catch (error) {
@@ -348,6 +363,7 @@ export class AntigravityAcpSessionManager {
     client: AntigravityAcpClient,
     payload: Record<string, unknown> | null,
     resumeId?: string | null,
+    skipPermissions = false,
   ): AcpSessionHandle {
     const reportedId = readOptionalString(payload?.sessionId);
     const sessionId = reportedId ?? resumeId;
@@ -369,6 +385,7 @@ export class AntigravityAcpSessionManager {
         .map((model) => readOptionalString(readObjectRecord(model)?.modelId))
         .filter((id): id is string => Boolean(id)),
       continuity: resumeId ? 'resumed' : 'started',
+      skipPermissions: Boolean(skipPermissions),
     };
   }
 

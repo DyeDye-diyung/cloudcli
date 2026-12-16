@@ -33,6 +33,7 @@ type SidebarModalsProps = {
   currentVersion: string;
   latestVersion: string | null;
   installMode: InstallMode;
+  customBuild?: boolean;
   updateAvailable: boolean;
   t: TFunction;
 };
@@ -71,6 +72,7 @@ export default function SidebarModals({
   currentVersion,
   latestVersion,
   installMode,
+  customBuild,
   updateAvailable,
   t,
 }: SidebarModalsProps) {
@@ -268,6 +270,7 @@ export default function SidebarModals({
         currentVersion={currentVersion}
         latestVersion={latestVersion}
         installMode={installMode}
+        customBuild={customBuild}
         updateAvailable={updateAvailable}
       />
     </>

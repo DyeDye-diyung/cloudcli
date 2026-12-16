@@ -128,6 +128,15 @@ export type WebsocketReconnectedEvent = {
   timestamp: number;
 };
 
+/** Acknowledges an accepted strict Antigravity quota-resume turn before dispatch. */
+export type StrictResumeAcceptedEvent = {
+  kind: 'strict_resume_accepted';
+  sessionId: string;
+  runId: string;
+  nativeId: string;
+  requestId: string;
+};
+
 /** Every frame a websocket subscriber can receive. */
 export type ServerEvent =
   | NormalizedMessage
@@ -140,6 +149,7 @@ export type ServerEvent =
   | QueuedMessageDispatchedEvent
   | ScheduledMessagesChangedEvent
   | SideQuestionEvent
+  | StrictResumeAcceptedEvent
   | WebsocketReconnectedEvent;
 
 /** Shared transport budgets used by the gateway replay log and client gap buffer. */

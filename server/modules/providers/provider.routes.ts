@@ -28,6 +28,12 @@ import type {
   UpsertProviderMcpServerInput,
 } from '@/shared/types.js';
 import { providerCliService } from '@/modules/providers/services/provider-cli.service.js';
+import {
+  readAntigravityRecentTurnProvenance,
+  readAntigravityTurnProvenance,
+  revokeAntigravityUnrestrictedProvenance,
+} from '@/modules/providers/list/antigravity/index.js';
+import { chatRunRegistry } from '@/modules/websocket/index.js';
 import { AppError, asyncHandler, createApiSuccessResponse, SIDE_QUESTION_ID_PATTERN } from '@/shared/utils.js';
 
 const router = express.Router();
@@ -752,9 +758,15 @@ router.get(
       sessionId,
       requestedModel,
     });
+    const recentTurnProvenance = provider === 'antigravity'
+      ? readAntigravityRecentTurnProvenance(sessionId)
+      : [];
+    const lastTurnProvenance = recentTurnProvenance[0]
+      ?? (provider === 'antigravity' ? readAntigravityTurnProvenance(sessionId) : null);
     res.json(createApiSuccessResponse({
       ...result,
       permissionMode: providerModelsService.readSessionPermissionMode(sessionId),
+      ...(lastTurnProvenance ? { lastTurnProvenance, recentTurnProvenance } : {}),
     }));
   }),
 );
@@ -816,6 +828,9 @@ router.post(
         code: 'INVALID_PERMISSION_MODE',
         statusCode: 400,
       });
+    }
+    if ((stored?.provider ?? provider) === 'antigravity' && permissionMode !== 'bypassPermissions') {
+      revokeAntigravityUnrestrictedProvenance(sessionId);
     }
     // Mirror active-model behavior for a composer that picked a mode just
     // before the session gateway created its row.
@@ -996,7 +1011,12 @@ router.get(
   '/sessions/running',
   asyncHandler(async (_req: Request, res: Response) => {
     const sessions = await sessionsService.listRunningSessions();
-    res.json(createApiSuccessResponse({ sessions }));
+    res.json(createApiSuccessResponse({
+      sessions,
+      ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
+        ? { recentTerminal: chatRunRegistry.listRecentCompletedRuns() }
+        : {}),
+    }));
   }),
 );
 

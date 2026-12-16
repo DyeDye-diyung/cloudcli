@@ -512,6 +512,8 @@ export type ProviderRuntimeWriter = {
    * edited); a plain announcement omits it.
    */
   setSessionId?(sessionId: string, replacement?: ProviderSessionIdReplacement): void;
+  /** Records the workspace directory leaf and active model ID for terminal completion push notifications. */
+  setAntigravityNotificationContext?(project: string, model: string | null): void;
   userId?: string | number | null;
   isWebSocketWriter?: boolean;
 };

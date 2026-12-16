@@ -331,7 +331,7 @@ test('providerMcpService global adder writes to all providers and rejects unsupp
     const zcodeProject = await readJson(path.join(workspacePath, 'zcode.json'));
     assert.ok(((zcodeProject.mcp as Record<string, unknown>).servers as Record<string, unknown>)['global-http']);
 
-    const antigravityProject = await readJson(path.join(workspacePath, '.gemini', 'mcp_config.json'));
+    const antigravityProject = await readJson(path.join(workspacePath, '.agents', 'mcp_config.json'));
     assert.ok((antigravityProject.mcpServers as Record<string, unknown>)['global-http']);
 
     await assert.rejects(
@@ -420,4 +420,58 @@ test('antigravity registration succeeds over an empty user MCP config file', { c
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('antigravity workspace editor preserves native MCP policy fields', { concurrency: false }, async () => {
+  const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'llm-mcp-antigravity-policy-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  await fs.mkdir(path.join(workspacePath, '.agents'), { recursive: true });
+  const restoreHomeDir = patchHomeDir(tempRoot);
+  try {
+    const configPath = path.join(workspacePath, '.agents', 'mcp_config.json');
+    await fs.writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          mcpServers: {
+            remotePolicy: {
+              serverUrl: 'https://mcp.example.com/http',
+              disabled: true,
+              disabledTools: ['dangerous_tool'],
+              customFlag: 'keep-me',
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const listed = await providerMcpService.listProviderMcpServersForScope('antigravity', 'project', {
+      workspacePath,
+    });
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].name, 'remotePolicy');
+    assert.equal(listed[0].transport, 'http');
+    assert.equal(listed[0].url, 'https://mcp.example.com/http');
+
+    await providerMcpService.upsertProviderMcpServer('antigravity', {
+      name: 'remotePolicy',
+      scope: 'project',
+      workspacePath,
+      transport: 'http',
+      url: 'https://mcp.example.com/v2',
+    });
+
+    const written = await readJson(configPath);
+    const updated = (written.mcpServers as Record<string, Record<string, unknown>>).remotePolicy;
+    assert.equal(updated.serverUrl, 'https://mcp.example.com/v2');
+    assert.equal(updated.disabled, true);
+    assert.deepEqual(updated.disabledTools, ['dangerous_tool']);
+    assert.equal(updated.customFlag, 'keep-me');
+  } finally {
+    restoreHomeDir();
+    await fs.rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
 

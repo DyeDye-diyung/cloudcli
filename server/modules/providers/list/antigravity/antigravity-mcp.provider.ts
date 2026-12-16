@@ -7,7 +7,6 @@
  * @module antigravity-mcp.provider
  */
 
-import { stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -30,29 +29,10 @@ const readServerRecords = (config: Record<string, unknown>): Record<string, unkn
   readObjectRecord(config.mcpServers) ?? readObjectRecord(config.mcp_servers) ?? {}
 );
 
-/**
- * Finds the project-level MCP config file.
- */
-const findProjectConfigPath = async (workspacePath: string): Promise<string | null> => {
-  const candidates = [
-    path.join(workspacePath, '.gemini', 'mcp_config.json'),
-    path.join(workspacePath, 'mcp_config.json'),
-    path.join(workspacePath, '.antigravity', 'mcp_config.json'),
-  ];
-
-  for (const candidate of candidates) {
-    try {
-      const stats = await stat(candidate);
-      if (stats.isFile()) {
-        return candidate;
-      }
-    } catch {
-      // Try next
-    }
-  }
-
-  return null;
-};
+/** Resolves the project-level MCP configuration file read by agy in the worktree. */
+const projectConfigPath = (workspacePath: string): string => (
+  path.join(workspacePath, '.agents', 'mcp_config.json')
+);
 
 /**
  * Resolves the user-level global MCP config file path. agy 1.1+ keeps its
@@ -76,9 +56,8 @@ export class AntigravityMcpProvider extends McpProvider {
   constructor() {
     super('antigravity', {
       scopes: ['user', 'project'],
-      transports: ['stdio', 'http', 'sse'],
-      // `cwd` is read back when normalizing, never written.
-      supportsWorkingDirectory: false,
+      transports: ['stdio', 'http'],
+      supportsWorkingDirectory: true,
       supportsEnvVarIndirection: false,
     });
   }
@@ -91,16 +70,7 @@ export class AntigravityMcpProvider extends McpProvider {
     workspacePath: string,
   ): Promise<Record<string, unknown>> {
     if (scope === 'project') {
-      const configPath = await findProjectConfigPath(workspacePath);
-      if (!configPath) {
-        return {};
-      }
-
-      try {
-        return readServerRecords(await readJsonConfig(configPath));
-      } catch {
-        return {};
-      }
+      return readServerRecords(await readJsonConfig(projectConfigPath(workspacePath)));
     }
 
     // User scope. `readJsonConfig` resolves a missing file to `{}` instead of
@@ -122,44 +92,25 @@ export class AntigravityMcpProvider extends McpProvider {
     workspacePath: string,
     servers: Record<string, unknown>,
   ): Promise<void> {
-    if (scope === 'project') {
-      let configPath = await findProjectConfigPath(workspacePath);
-
-      if (!configPath) {
-        configPath = path.join(workspacePath, '.gemini', 'mcp_config.json');
-      }
-
-      this.assertPathSecurity(configPath, workspacePath);
-
-      let config: Record<string, unknown> = {};
-      try {
-        config = await readJsonConfig(configPath);
-      } catch {
-        config = {};
-      }
-
-      config.mcpServers = servers;
-      await writeJsonConfig(configPath, config);
-      return;
-    }
-
-    // User scope
-    const configPath = resolveUserConfigPath();
-    let config: Record<string, unknown> = {};
-    try {
-      config = await readJsonConfig(configPath);
-    } catch {
-      config = {};
-    }
-
+    const configPath = scope === 'project'
+      ? projectConfigPath(workspacePath)
+      : resolveUserConfigPath();
+    if (scope === 'project') this.assertPathSecurity(configPath, workspacePath);
+    const config = await readJsonConfig(configPath);
+    delete config.mcp_servers;
     config.mcpServers = servers;
     await writeJsonConfig(configPath, config);
   }
 
   /**
-   * Builds Antigravity MCP server configuration from normalized input.
+   * Builds Antigravity MCP server configuration from normalized input, preserving
+   * unmanaged native policy fields (`timeoutSeconds`, `disabled`, etc.).
    */
-  protected buildServerConfig(input: UpsertProviderMcpServerInput): Record<string, unknown> {
+  protected buildServerConfig(
+    input: UpsertProviderMcpServerInput,
+    previousConfig?: unknown,
+  ): Record<string, unknown> {
+    const config = { ...readObjectRecord(previousConfig) };
     if (input.transport === 'stdio') {
       if (!input.command?.trim()) {
         throw new AppError('command is required for stdio MCP servers.', {
@@ -168,14 +119,20 @@ export class AntigravityMcpProvider extends McpProvider {
         });
       }
 
+      delete config.serverUrl;
+      delete config.url;
+      delete config.headers;
+      delete config.transport;
       return {
+        ...config,
         command: input.command,
-        args: input.args ?? [],
-        env: input.env ?? {},
+        args: input.args ?? config.args ?? [],
+        env: input.env ?? config.env ?? {},
+        cwd: input.cwd ?? config.cwd,
       };
     }
 
-    if (input.transport === 'http' || input.transport === 'sse') {
+    if (input.transport === 'http') {
       if (!input.url?.trim()) {
         throw new AppError(`url is required for ${input.transport} MCP servers.`, {
           code: 'MCP_URL_REQUIRED',
@@ -183,9 +140,15 @@ export class AntigravityMcpProvider extends McpProvider {
         });
       }
 
+      delete config.command;
+      delete config.args;
+      delete config.cwd;
+      delete config.url;
+      delete config.transport;
       return {
-        url: input.url,
-        headers: input.headers ?? {},
+        ...config,
+        serverUrl: input.url,
+        headers: input.headers ?? config.headers ?? {},
       };
     }
 
@@ -228,9 +191,9 @@ export class AntigravityMcpProvider extends McpProvider {
       };
     }
 
-    // Handle http/sse configuration
-    if (typeof config.url === 'string') {
-      const url = config.url.trim();
+    const endpoint = readOptionalString(config.serverUrl) ?? readOptionalString(config.url);
+    if (endpoint) {
+      const url = endpoint.trim();
       if (!url) {
         return null;
       }

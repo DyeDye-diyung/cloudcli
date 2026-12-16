@@ -9,6 +9,7 @@ type SystemUpdateDependencies = {
   homeDirectory: string;
   installMode: 'git' | 'npm';
   isPlatform: boolean;
+  customBuild?: boolean;
   environment: NodeJS.ProcessEnv;
   runShellCommand(
     command: string,
@@ -29,6 +30,16 @@ export function createSystemUpdateService(dependencies: SystemUpdateDependencies
   return {
     /** Selects and executes the correct update workflow for this installation. */
     async updateSystem() {
+      if (dependencies.customBuild && !dependencies.isPlatform) {
+        const error = 'In-app self-update is disabled for this custom-maintained fork build to protect global npm packages and local branch customizations. Run the local staged upgrade script instead.';
+        dependencies.logInfo('Blocked in-app update on custom fork build:', error);
+        return {
+          success: false as const,
+          customBuild: true as const,
+          statusCode: 403 as const,
+          error,
+        };
+      }
       const updateCommand = dependencies.isPlatform
         ? 'npm run update:platform'
         : dependencies.installMode === 'git'

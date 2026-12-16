@@ -3,14 +3,13 @@
 import './load-env.js';
 import fs, { promises as fsPromises } from 'fs';
 import path from 'path';
-import os from 'os';
 import http from 'http';
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import compression from 'compression';
 
-import { findApplicationRoot, getModuleDirectory, IS_PLATFORM, terminalTextStyles } from '@/shared/utils.js';
+import { cloudcliStatePath, findApplicationRoot, getModuleDirectory, IS_PLATFORM, terminalTextStyles } from '@/shared/utils.js';
 import {
     closeSessionsWatcher,
     initializeSessionsWatcher,
@@ -120,6 +119,7 @@ const systemRoutes = createSystemModule({
     appRoot: APP_ROOT,
     installMode,
     isPlatform: IS_PLATFORM,
+    customBuild: true,
 });
 const appBranding = createAppBrandingService({
     appRoot: APP_ROOT,
@@ -264,7 +264,15 @@ app.get('/health', (req, res) => {
         status: 'ok',
         timestamp: new Date().toISOString(),
         installMode,
-        version: RUNNING_VERSION
+        version: RUNNING_VERSION,
+        customBuild: true,
+        ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
+            ? {
+                antigravityStrictResume: 1,
+                antigravityStrictUnrestrictedResume: 1,
+                antigravityStructuredQuota: 2,
+            }
+            : {}),
     });
 });
 
@@ -429,7 +437,7 @@ const SERVER_PORT = Number.parseInt(process.env.SERVER_PORT || '3001', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 const DISPLAY_HOST = getConnectableHost(HOST);
 const VITE_PORT = process.env.VITE_PORT || 5173;
-const LOCAL_SERVER_MARKER_PATH = path.join(os.homedir(), '.cloudcli', 'local-server.json');
+const LOCAL_SERVER_MARKER_PATH = cloudcliStatePath('local-server.json');
 
 function getErrorCode(error: unknown): string | undefined {
     if (typeof error !== 'object' || error === null || !('code' in error)) {

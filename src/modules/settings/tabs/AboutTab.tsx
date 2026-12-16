@@ -1,7 +1,14 @@
 import { Cloud, ExternalLink, MessageSquare, Star, Users } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
-import { BUILD_INFO, CLOUDCLI_WORDMARK_FONT_FAMILY, GITHUB_REPO_NAME, GITHUB_REPO_OWNER, GITHUB_REPO_URL } from '@/shared/constants';
+import {
+  BUILD_INFO,
+  CLOUDCLI_WORDMARK_FONT_FAMILY,
+  CUSTOM_FORK_UPGRADE_COMMAND,
+  GITHUB_REPO_NAME,
+  GITHUB_REPO_OWNER,
+  GITHUB_REPO_URL,
+} from '@/shared/constants';
 import { IS_PLATFORM, formatBuildVersion } from '@/shared/utils';
 import { useVersionCheck } from '@/shared/hooks/useVersionCheck';
 import PremiumFeatureCard from '@/modules/settings/PremiumFeatureCard';
@@ -29,8 +36,9 @@ function DiscordIcon({ className }: { className?: string }) {
 /** Rendered by Settings for the "about" tab, showing version, links and premium upsell cards. */
 export default function AboutTab() {
   const { t } = useTranslation('settings');
-  const { updateAvailable, latestVersion, currentVersion, releaseInfo } = useVersionCheck(GITHUB_REPO_OWNER, GITHUB_REPO_NAME);
+  const { updateAvailable, latestVersion, currentVersion, releaseInfo, customBuild } = useVersionCheck(GITHUB_REPO_OWNER, GITHUB_REPO_NAME);
   const releasesUrl = releaseInfo?.htmlUrl || `${GITHUB_REPO_URL}/releases`;
+  const targetTag = `v${(latestVersion || currentVersion || 'latest').replace(/^v/, '')}`;
 
   return (
     <div className="space-y-6">
@@ -55,6 +63,11 @@ export default function AboutTab() {
             >
               {formatBuildVersion(currentVersion, BUILD_INFO.commit)}
             </a>
+            {customBuild && !IS_PLATFORM && (
+              <span className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                {t('about.customBuildBadge')}
+              </span>
+            )}
             {BUILD_INFO.buildTime && (
               <span className="text-[11px] text-muted-foreground/60">{BUILD_INFO.buildTime}</span>
             )}
@@ -127,6 +140,23 @@ export default function AboutTab() {
           cloudcli.ai
         </a>
       </div>
+
+      {/* Custom fork maintenance & safe local upgrade notice */}
+      {customBuild && !IS_PLATFORM && (
+        <div className="space-y-2 rounded-xl border border-amber-500/25 bg-amber-500/5 p-4">
+          <h4 className="text-sm font-medium text-foreground">
+            {t('about.customBuildTitle', { repo: `${GITHUB_REPO_OWNER}/${GITHUB_REPO_NAME}`, version: currentVersion })}
+          </h4>
+          <p className="text-xs text-muted-foreground">
+            {t('about.customBuildDescription')}
+          </p>
+          <div className="rounded-lg border border-border/60 bg-background px-3 py-2">
+            <code className="font-mono text-xs text-foreground">
+              {`${CUSTOM_FORK_UPGRADE_COMMAND} --tag ${targetTag}`}
+            </code>
+          </div>
+        </div>
+      )}
 
       {/* Hosted CTA (OSS mode only) */}
       {!IS_PLATFORM && (

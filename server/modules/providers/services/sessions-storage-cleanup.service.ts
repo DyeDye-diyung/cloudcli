@@ -581,7 +581,12 @@ export const sessionsStorageCleanupService = createSessionsStorageCleanupService
     force: true,
     deletedFromDisk: true,
   }),
-  sweepDerivedAssets,
-  sweepUnreferencedUploads,
+  // Only an instance with a complete view of attachment references may sweep shared assets.
+  sweepDerivedAssets: process.env.CLOUDCLI_SHARED_ASSETS === '1'
+    ? async () => ({ files: 0, bytes: 0 })
+    : sweepDerivedAssets,
+  sweepUnreferencedUploads: process.env.CLOUDCLI_SHARED_ASSETS === '1'
+    ? async () => ({ files: 0, bytes: 0 })
+    : sweepUnreferencedUploads,
   now: () => new Date(),
 });

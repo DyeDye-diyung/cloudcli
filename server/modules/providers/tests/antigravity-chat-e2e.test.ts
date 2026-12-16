@@ -152,6 +152,7 @@ before(async () => {
       // watcher roots and any other home-relative state stay isolated from
       // the developer's real environment.
       HOME: e2eHome,
+      CLOUDCLI_STATE_DIR: path.join(e2eHome, '.cloudcli'),
       SERVER_PORT: '0',
       HOST: '127.0.0.1',
       DATABASE_PATH: path.join(e2eHome, 'auth.db'),

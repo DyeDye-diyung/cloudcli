@@ -104,6 +104,8 @@ type ChatRun = {
   readonly baseRowId?: string | null;
   startedAt: number;
   completedAt: number | null;
+  /** Sequence watermark captured when `complete` closed this run, for bounded runId replay. */
+  completedLastSeq?: number;
   /**
    * Why this run is about to end, when the end was decided here rather than
    * by the engine: the abort path, the supersede path, and the dispatch-error
@@ -302,6 +304,7 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
     outbound.actualSessionId = run.appSessionId;
     run.status = 'completed';
     run.completedAt = Date.now();
+    run.completedLastSeq = run.channel.lastSeq;
     // Every run leaves through this one branch, whichever runtime produced it
     // and whoever decided it should stop, so this is the only place that can
     // record why it ended without each provider having to remember to.
@@ -602,6 +605,30 @@ export const chatRunRegistry = {
         provider: run.provider,
         startedAt: run.startedAt,
         lastSeq: run.channel.lastSeq,
+      }));
+  },
+
+  /** Lists runs that settled within the retention window so fast quota failures remain replayable by `runId`. */
+  listRecentCompletedRuns(): Array<{
+    sessionId: string;
+    runId: string;
+    provider: LLMProvider;
+    startedAt: number;
+    completedAt: number | null;
+    lastSeq: number;
+  }> {
+    const now = Date.now();
+    return Array.from(runs.values())
+      .filter((run) => run.status === 'completed'
+        && run.completedAt !== null
+        && now - run.completedAt <= COMPLETED_RUN_RETENTION_MS)
+      .map((run) => ({
+        sessionId: run.appSessionId,
+        runId: run.runId,
+        provider: run.provider,
+        startedAt: run.startedAt,
+        completedAt: run.completedAt,
+        lastSeq: run.completedLastSeq ?? run.channel.lastSeq,
       }));
   },
 

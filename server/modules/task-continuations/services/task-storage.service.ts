@@ -1,11 +1,12 @@
-import os from 'node:os';
 import path from 'node:path';
+
+import { cloudcliStatePath } from '@/shared/utils.js';
 
 const TASK_ROOT_ENV = 'CLOUDCLI_TASKS_DIR';
 
 /** Returns the configured task output root shared by workers and recovery scans. */
 export function getTaskContinuationTasksRoot(): string {
-  return path.resolve(process.env[TASK_ROOT_ENV] || path.join(os.homedir(), '.cloudcli', 'tasks'));
+  return path.resolve(process.env[TASK_ROOT_ENV] || cloudcliStatePath('tasks'));
 }
 
 /**

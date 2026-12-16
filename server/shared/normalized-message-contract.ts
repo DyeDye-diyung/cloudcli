@@ -88,6 +88,8 @@ const NORMALIZED_MESSAGE_KEYS = [
   'summaryKey',
   'taskId',
   'taskType',
+  'terminalCode',
+  'terminalNativeStep',
   'text',
   'timestamp',
   'tokenBudget',

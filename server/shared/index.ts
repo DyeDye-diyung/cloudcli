@@ -1,5 +1,6 @@
 export { appendFilesInputTag, buildCodexInputItems, normalizeImageDescriptors, parseFilesInputTag } from './image-attachments.js';
 export {
+  cloudcliStatePath,
   createCompleteMessage,
   createNormalizedMessage,
   findApplicationRoot,

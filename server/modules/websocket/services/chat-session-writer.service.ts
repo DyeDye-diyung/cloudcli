@@ -1,3 +1,6 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import { join } from 'node:path';
 import { WS_OPEN_STATE } from '@/modules/websocket/services/websocket-state.service.js';
 import type {
   LLMProvider,
@@ -113,6 +116,12 @@ export class ChatSessionWriter {
    */
   isWebSocketWriter = true;
 
+  // Per-run tail buffer for final-line Antigravity task-status notifications;
+  // never shared across runs or history replay.
+  private agyReplyTail = '';
+  private agyProject: string | undefined;
+  private agyModel: string | undefined;
+
   private readonly options: ChatSessionWriterOptions;
   /**
    * Every socket currently watching this run, not just the one that started
@@ -196,6 +205,9 @@ export class ChatSessionWriter {
     const outbound = this.options.decorateOutboundEvent(message);
     if (outbound) {
       this.forward(outbound);
+      if (this.options.appSessionId && this.options.provider === 'antigravity') {
+        this.trackAntigravityCompletion(outbound);
+      }
       // Every engine's reply text crosses this one point, so this is where
       // the notification reply preview stays current for the run's terminal
       // push — whatever the engine, and without each runtime having to track
@@ -244,6 +256,57 @@ export class ChatSessionWriter {
     const outbound = this.options.decorateOutboundEvent(message);
     if (outbound) {
       this.forward(outbound);
+    }
+  }
+
+  /** Records the workspace directory leaf and active model ID for terminal WeChat push notifications. */
+  setAntigravityNotificationContext(project: string, model: string | null): void {
+    this.agyProject = project?.slice(0, 150);
+    this.agyModel = model?.slice(0, 150);
+  }
+
+  private trackAntigravityCompletion(event: NormalizedMessage): void {
+    if (event.parentToolUseId || event.isCompactSummary) return;
+    if (event.kind === 'tool_use' || event.kind === 'permission_request' || event.kind === 'error') {
+      this.agyReplyTail = '';
+      return;
+    }
+    if (
+      event.kind === 'stream_delta'
+      && typeof event.content === 'string'
+      && (!event.role || event.role === 'assistant')
+    ) {
+      const tail = this.agyReplyTail + event.content;
+      // A truncation boundary must not turn an inline example into its own line.
+      this.agyReplyTail = tail.length > 512 ? `…${tail.slice(-512)}` : tail;
+      return;
+    }
+    if (event.kind !== 'complete') return;
+    const tail = this.agyReplyTail.trimEnd();
+    this.agyReplyTail = '';
+    const state = process.env.CLOUDCLI_STATE_DIR;
+    if (!state || event.aborted || event.exitCode !== 0 || event.success !== true) return;
+    const status = /(?:^|\n)\[\[TASK_STATUS:(SUCCESS|NEEDS_INPUT|BLOCKED|FAILED)\]\]$/.exec(tail)?.[1];
+    if (!status) return;
+    const script = join(state, '..', 'wxpush-stdio.py');
+    if (!fs.existsSync(script)) return;
+    const warn = () => console.warn('[Antigravity] Completion WeChat notification was not confirmed.');
+    try {
+      // Only a dedicated line immediately above the final marker can leave the chat.
+      const previous = tail.split('\n').at(-2)?.trimEnd() ?? '';
+      const reason = /^通知原因[：:][ \t]*(.{1,150})$/u.exec(previous)?.[1];
+      const child = execFile(
+        '/usr/bin/python3',
+        ['-I', '-B', script, '--turn-complete', status, '--details'],
+        { timeout: 8000 },
+        (error) => {
+          if (error) warn();
+        },
+      );
+      child.stdin?.on('error', warn);
+      child.stdin?.end(JSON.stringify({ project: this.agyProject, model: this.agyModel, reason }));
+    } catch {
+      warn();
     }
   }
 

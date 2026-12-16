@@ -21,3 +21,13 @@ export {
   type AntigravityQuotaGroup,
   type AntigravityQuotaData,
 } from './antigravity-quota.provider.js';
+export {
+  inspectAntigravityNativeTurnFailure,
+  parseStrictAntigravityResumeTarget,
+  readAntigravityRecentTurnProvenance,
+  readAntigravityTurnProvenance,
+  revokeAntigravityUnrestrictedProvenance,
+  verifyAntigravityStrictProvenance,
+  type AntigravityTurnProvenance,
+  type StrictAntigravityResumeTarget,
+} from './antigravity-turn-provenance.js';

@@ -56,3 +56,18 @@ test('buildAntigravitySubprocessEnv does not mutate the process environment', ()
 
   assert.equal(process.env.SSH_CONNECTION, '192.168.1.2 51000 192.168.1.9 22');
 });
+
+test('buildAntigravitySubprocessEnv drops stale inherited DISPLAY', () => {
+  const previousDisplay = process.env.DISPLAY;
+  process.env.DISPLAY = 'localhost:10.0';
+  try {
+    const env = buildAntigravitySubprocessEnv();
+    assert.equal(env.DISPLAY, undefined);
+  } finally {
+    if (previousDisplay === undefined) {
+      delete process.env.DISPLAY;
+    } else {
+      process.env.DISPLAY = previousDisplay;
+    }
+  }
+});

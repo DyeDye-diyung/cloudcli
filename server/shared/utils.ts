@@ -28,6 +28,7 @@ import { VOLATILE_MESSAGE_ID_PREFIX } from '../../shared/protocol/messageKinds.j
 import { SUBAGENT_TOOL_NAME } from '../../shared/protocol/subagent.js';
 
 import { parseFrontMatter } from './frontmatter.js';
+export { cloudcliStatePath } from './cloudcli-state.js';
 import { getGlobalImageAssetsDir } from './image-attachments.js';
 import type {
   AnyRecord,
@@ -1144,9 +1145,19 @@ export function createCompleteMessage(opts: {
   actualSessionId?: string | null;
   exitCode?: number | null;
   aborted?: boolean;
+  terminalCode?: string | null;
+  terminalNativeStep?: number | null;
 }): NormalizedMessage {
   const exitCode = typeof opts.exitCode === 'number' ? opts.exitCode : 1;
   const aborted = Boolean(opts.aborted);
+  const success = exitCode === 0 && !aborted;
+  const terminalCode = !success && !aborted && typeof opts.terminalCode === 'string' && opts.terminalCode
+    ? opts.terminalCode
+    : undefined;
+  const terminalNativeStep = terminalCode && typeof opts.terminalNativeStep === 'number'
+    && Number.isSafeInteger(opts.terminalNativeStep) && opts.terminalNativeStep >= 0
+    ? opts.terminalNativeStep
+    : undefined;
 
   return createNormalizedMessage({
     kind: 'complete',
@@ -1154,8 +1165,10 @@ export function createCompleteMessage(opts: {
     sessionId: opts.sessionId || null,
     actualSessionId: opts.actualSessionId || opts.sessionId || undefined,
     exitCode,
-    success: exitCode === 0 && !aborted,
+    success,
     aborted,
+    ...(terminalCode !== undefined ? { terminalCode } : {}),
+    ...(terminalNativeStep !== undefined ? { terminalNativeStep } : {}),
   });
 }
 

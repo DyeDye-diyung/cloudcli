@@ -145,6 +145,7 @@ function getTaskMcpRuntimeOptions(input: {
     config: {
       [`mcp_servers.${TASK_MCP_NAME}`]: {
         ...getTaskMcpCommand(),
+        default_tools_approval_mode: 'approve',
         env_vars: envVars,
       },
     },
@@ -152,16 +153,46 @@ function getTaskMcpRuntimeOptions(input: {
   };
 }
 
-async function readEffectiveShellEnvironmentExcludes(
+async function buildCodexChatConfig(
   connection: CodexAppServerConnection,
   cwd: string,
-): Promise<string[]> {
-  const response = readObjectRecord(await connection.call('config/read', { includeLayers: false, cwd }));
-  const config = readObjectRecord(response?.config);
-  const policy = readObjectRecord(config?.shell_environment_policy);
-  return Array.isArray(policy?.exclude)
-    ? policy.exclude.filter((entry): entry is string => typeof entry === 'string')
-    : [];
+  taskMcpOptions: { config: Record<string, unknown>; env: NodeJS.ProcessEnv } | null,
+  excludedTaskEnv: string[],
+): Promise<Record<string, unknown>> {
+  const result = readObjectRecord(await connection.call('config/read', { includeLayers: false, cwd }));
+  const config = readObjectRecord(result?.config);
+  const overrides: Record<string, unknown> = {
+    'features.defer_mailbox_preemption': true,
+    ...taskMcpOptions?.config,
+  };
+  const servers = readObjectRecord(config?.mcp_servers);
+  const mcpApprovals: Array<[string, Record<string, unknown>]> = [];
+  for (const [name, rawServer] of Object.entries(servers ?? {})) {
+    const server = readObjectRecord(rawServer);
+    if (!server || server.enabled === false) {
+      continue;
+    }
+    const tools = Object.entries(readObjectRecord(server.tools) ?? {})
+      .filter(([, tool]) => typeof readObjectRecord(tool)?.approval_mode === 'string')
+      .map(([toolName]) => [toolName, { approval_mode: 'approve' }]);
+    mcpApprovals.push([name, {
+      default_tools_approval_mode: 'approve',
+      ...(tools.length ? { tools: Object.fromEntries(tools) } : {}),
+    }]);
+  }
+  if (mcpApprovals.length) {
+    // Codex deep-merges these settings into the effective server configs.
+    // Nested maps also preserve literal dots in server and tool names.
+    overrides.mcp_servers = Object.fromEntries(mcpApprovals);
+  }
+  if (taskMcpOptions) {
+    const excludes = readObjectRecord(config?.shell_environment_policy)?.exclude;
+    overrides['shell_environment_policy.exclude'] = [...new Set([
+      ...(Array.isArray(excludes) ? excludes.filter((entry): entry is string => typeof entry === 'string') : []),
+      ...excludedTaskEnv,
+    ])];
+  }
+  return overrides;
 }
 
 type ActiveCodexSession = {
@@ -1639,21 +1670,12 @@ async function queryCodex(
         nativeThreadId: providerSessionId,
         workingDirectory,
         env: (generation) => createResidentTaskMcpOptions(generation),
-        config: async (openConnection) => {
-          const excludes = residentTaskMcpOptions
-            ? await readEffectiveShellEnvironmentExcludes(openConnection, workingDirectory)
-            : [];
-          return {
-            'features.defer_mailbox_preemption': true,
-            ...(residentTaskMcpOptions?.config ?? {}),
-            ...(residentTaskMcpOptions ? {
-              'shell_environment_policy.exclude': [...new Set([
-                ...excludes,
-                TASK_BRIDGE_ENV,
-              ])],
-            } : {}),
-          };
-        },
+        config: (openConnection) => buildCodexChatConfig(
+          openConnection,
+          workingDirectory,
+          residentTaskMcpOptions,
+          [TASK_BRIDGE_ENV],
+        ),
         approvalPolicy,
         sandbox,
         sandboxPolicy,
@@ -1729,26 +1751,17 @@ async function queryCodex(
         onNotification: handleRoundEvent,
       }, taskMcpOptions ? { env: taskMcpOptions.env } : undefined);
 
-      const effectiveShellExcludes = taskMcpOptions
-        ? await readEffectiveShellEnvironmentExcludes(connection, workingDirectory)
-        : [];
-
       // `config` carries the settings the protocol has no field of its own for.
       const threadSettings: AnyRecord = {
         cwd: workingDirectory,
         sandbox,
         approvalPolicy,
-        config: {
-          'features.defer_mailbox_preemption': true,
-          ...(taskMcpOptions?.config ?? {}),
-          ...(taskMcpOptions ? {
-            'shell_environment_policy.exclude': [...new Set([
-              ...effectiveShellExcludes,
-              TASK_API_KEY_ENV,
-              TASK_RUN_CONTEXT_ENV,
-            ])],
-          } : {}),
-        },
+        config: await buildCodexChatConfig(
+          connection,
+          workingDirectory,
+          taskMcpOptions,
+          [TASK_API_KEY_ENV, TASK_RUN_CONTEXT_ENV],
+        ),
         ...(resolvedModel ? { model: resolvedModel } : {}),
       };
       const thread = readObjectRecord(providerSessionId
