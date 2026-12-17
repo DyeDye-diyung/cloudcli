@@ -3,15 +3,17 @@
  *
  * Detects an agy login kept outside the OAuth token file, in the operating
  * system's credential store: the macOS login keychain (service `gemini`,
- * account `antigravity`), the Windows Credential Manager generic credential
- * (`gemini:antigravity`), or the Linux Secret Service item (attributes
- * `service=gemini`, `username=antigravity`) — all written by agy through the
- * Go keyring library.
+ * account `antigravity-unified` or legacy `antigravity`), the Windows
+ * Credential Manager generic credential (`gemini:antigravity-unified` or
+ * `gemini:antigravity`), or the Linux Secret Service item (attributes
+ * `service=gemini`, `username=antigravity-unified` or `username=antigravity`)
+ * — all written by agy through the Go keyring library.
  *
- * agy writes the token file on a completed login, but later refreshes can
- * update only the credential store — and a failed refresh can clear the file
- * while the stored copy stays valid — so the file alone under-reports
- * authenticated state and traps the UI in its login prompt.
+ * Current agy builds (unified login) store credentials under
+ * `antigravity-unified`; older agy 1.5 builds used `antigravity`. Probes check
+ * `antigravity-unified` first and fall back to `antigravity` so account
+ * switches on current agy builds work out of the box without dropping backward
+ * compatibility.
  *
  * @module antigravity-credential-store
  */
@@ -20,12 +22,15 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
 /**
- * The macOS keychain addresses the agy credential as service + account;
- * Windows Credential Manager joins them into a single target name.
+ * Keyring service and ordered account names (newest unified login format first,
+ * legacy format second). Windows Credential Manager joins service + account
+ * into a single `service:account` target name.
+ *
+ * Consumers: `antigravity-auth.provider.ts` and the antigravity test suite.
  */
 const ANTIGRAVITY_KEYCHAIN_SERVICE = 'gemini';
-const ANTIGRAVITY_KEYCHAIN_ACCOUNT = 'antigravity';
-const ANTIGRAVITY_WINDOWS_CREDENTIAL_TARGET = `${ANTIGRAVITY_KEYCHAIN_SERVICE}:${ANTIGRAVITY_KEYCHAIN_ACCOUNT}`;
+const ANTIGRAVITY_KEYCHAIN_ACCOUNTS = ['antigravity-unified', 'antigravity'] as const;
+export type AntigravityKeychainAccount = (typeof ANTIGRAVITY_KEYCHAIN_ACCOUNTS)[number];
 
 /**
  * Environment switch that disables every credential-store probe. Test suites
@@ -42,9 +47,11 @@ const LEGACY_SKIP_ENV_VARS = ['CLOUDCLI_SKIP_KEYCHAIN', 'CLOUDCLI_ANTIGRAVITY_SK
 
 /**
  * Runs one read-only credential-store query and returns its stdout. Injectable
- * so tests can exercise both platform probes on any machine.
+ * so tests can exercise all platform probes on any machine.
+ *
+ * Consumers: platform credential-store helpers in this module and their unit tests.
  */
-type CredentialStoreCommandRunner = (command: string, args: string[]) => string;
+export type CredentialStoreCommandRunner = (command: string, args: string[]) => string;
 
 function runCredentialStoreCommand(command: string, args: string[]): string {
   return execFileSync(command, args, {
@@ -56,51 +63,91 @@ function runCredentialStoreCommand(command: string, args: string[]): string {
 }
 
 /**
- * macOS login keychain: `security find-generic-password` exits non-zero when
- * the item is missing, so a successful run is the signal. `security` prints
- * item attributes only (never the password without `-w`), keeping the probe
- * read-only.
+ * Returns the highest-priority Antigravity account entry present in the macOS
+ * login keychain (`antigravity-unified` before legacy `antigravity`), or `null`
+ * when none exists. `security` is invoked without `-w`, so secret payloads are
+ * never read or printed.
  *
- * Consumers: hasStoredAntigravityCredential; the antigravity test suite, which
- * injects a runner to pin both outcomes.
+ * Consumers: `hasMacKeychainCredential`, `getStoredAntigravityCredentialAccount`,
+ * and the antigravity test suite.
  */
-export function hasMacKeychainCredential(run: CredentialStoreCommandRunner = runCredentialStoreCommand): boolean {
+export function detectMacKeychainCredentialAccount(
+  run: CredentialStoreCommandRunner = runCredentialStoreCommand,
+  accounts: readonly AntigravityKeychainAccount[] = ANTIGRAVITY_KEYCHAIN_ACCOUNTS,
+): AntigravityKeychainAccount | null {
+  for (const account of accounts) {
+    try {
+      run('security', [
+        'find-generic-password',
+        '-s', ANTIGRAVITY_KEYCHAIN_SERVICE,
+        '-a', account,
+      ]);
+      return account;
+    } catch {
+      // Missing item exits non-zero; continue to legacy fallback if any.
+    }
+  }
+  return null;
+}
+
+/**
+ * macOS login keychain boolean presence wrapper (`antigravity-unified` first,
+ * then legacy `antigravity`).
+ *
+ * Consumers: the antigravity provider test suite (`antigravity.test.ts` and
+ * `antigravity-credential-store.test.ts`).
+ */
+export function hasMacKeychainCredential(
+  run: CredentialStoreCommandRunner = runCredentialStoreCommand,
+): boolean {
+  return detectMacKeychainCredentialAccount(run) !== null;
+}
+
+/**
+ * Returns the highest-priority Antigravity account entry present in Windows
+ * Credential Manager from a single `cmdkey /list` invocation, or `null` when
+ * none matches. Unfiltered `cmdkey /list` is used intentionally because
+ * `cmdkey /list:<target>` echoes the requested target in its header even when
+ * nothing is stored.
+ *
+ * Consumers: `hasWindowsCredentialManagerCredential`,
+ * `getStoredAntigravityCredentialAccount`, and the antigravity test suite.
+ */
+export function detectWindowsCredentialManagerAccount(
+  run: CredentialStoreCommandRunner = runCredentialStoreCommand,
+  accounts: readonly AntigravityKeychainAccount[] = ANTIGRAVITY_KEYCHAIN_ACCOUNTS,
+): AntigravityKeychainAccount | null {
   try {
-    run('security', [
-      'find-generic-password',
-      '-s', ANTIGRAVITY_KEYCHAIN_SERVICE,
-      '-a', ANTIGRAVITY_KEYCHAIN_ACCOUNT,
-    ]);
-    return true;
+    const lines = run('cmdkey', ['/list'])
+      .toLowerCase()
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd());
+    // Evaluate in priority order (`antigravity-unified` before `antigravity`),
+    // anchoring `target=gemini:<account>` to end-of-line so unrelated suffixes
+    // like `target=gemini:antigravity-foo` never match.
+    for (const account of accounts) {
+      const expectedSuffix = `target=${ANTIGRAVITY_KEYCHAIN_SERVICE}:${account}`;
+      if (lines.some((line) => line.endsWith(expectedSuffix))) {
+        return account;
+      }
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
 /**
- * Windows Credential Manager: `cmdkey /list` always exits 0 — even when
- * nothing matches — so the serialized `target=gemini:antigravity` entry line is
- * the signal. The unfiltered listing is used on purpose: `cmdkey
- * /list:<target>` echoes the requested target in its header even when nothing
- * is stored, which would make a naive match always true.
+ * Windows Credential Manager boolean presence wrapper (`antigravity-unified`
+ * first, then legacy `antigravity`).
  *
- * Consumers: hasStoredAntigravityCredential; the antigravity test suite, which
- * injects a runner to pin both outcomes.
+ * Consumers: the antigravity provider test suite (`antigravity.test.ts` and
+ * `antigravity-credential-store.test.ts`).
  */
 export function hasWindowsCredentialManagerCredential(
   run: CredentialStoreCommandRunner = runCredentialStoreCommand,
 ): boolean {
-  try {
-    const stdout = run('cmdkey', ['/list']);
-    // Anchor the target to the end of its line: `target=gemini:antigravity-foo`
-    // must not count as a login for `gemini:antigravity`.
-    return stdout
-      .toLowerCase()
-      .split(/\r?\n/)
-      .some((line) => line.trimEnd().endsWith(`target=${ANTIGRAVITY_WINDOWS_CREDENTIAL_TARGET}`));
-  } catch {
-    return false;
-  }
+  return detectWindowsCredentialManagerAccount(run) !== null;
 }
 
 /**
@@ -118,40 +165,90 @@ function getSessionBusAddress(): string | null {
 }
 
 /**
- * Linux Secret Service: agy 1.5+ writes the login through the Go keyring
- * library into the desktop keyring as a generic item with attributes
- * `service=gemini`, `username=antigravity`, and no longer creates
- * `antigravity-oauth-token` in the data root. `gdbus` (glib2) is used because
- * it ships with both GNOME and KDE desktops, unlike `secret-tool`.
+ * Linux Secret Service: agy writes the login through the Go keyring library
+ * into the desktop keyring as a generic item with `service=gemini` and
+ * `username=antigravity-unified` (or `username=antigravity` on pre-unified
+ * agy 1.5 builds), without creating an OAuth token file on disk.
  *
- * `SearchItems` returns the unlocked and the locked matches; a path in either
- * list means the credential exists (an unknown lock state must not read as
- * logged out). A missing address, missing `gdbus`, or an unreachable bus all
- * yield false, which is the previous headless-server behavior.
+ * `SearchItems` only returns D-Bus object paths (`(unlocked, locked)`), never
+ * secret payloads; a path in either list means the credential exists (an
+ * unknown lock state must not read as logged out). Because `SearchItems` exits
+ * 0 with `(@ao [], @ao [])` when an attribute pair is absent, any thrown error
+ * means `gdbus` or the Secret Service bus itself failed — abort immediately
+ * rather than repeating a failing/timing-out bus call for the fallback name.
  *
- * Consumers: hasStoredAntigravityCredential; the antigravity test suite, which
- * injects a runner to pin both outcomes.
+ * Consumers: `hasLinuxSecretServiceCredential`,
+ * `getStoredAntigravityCredentialAccount`, and the antigravity test suite.
+ */
+export function detectLinuxSecretServiceCredentialAccount(
+  run: CredentialStoreCommandRunner = runCredentialStoreCommand,
+  accounts: readonly AntigravityKeychainAccount[] = ANTIGRAVITY_KEYCHAIN_ACCOUNTS,
+): AntigravityKeychainAccount | null {
+  const address = getSessionBusAddress();
+  if (!address) return null;
+  try {
+    for (const account of accounts) {
+      const stdout = run('gdbus', [
+        'call',
+        '--address', address,
+        '--dest', 'org.freedesktop.secrets',
+        '--object-path', '/org/freedesktop/secrets',
+        '--method', 'org.freedesktop.Secret.Service.SearchItems',
+        `{'service': '${ANTIGRAVITY_KEYCHAIN_SERVICE}', 'username': '${account}'}`,
+      ]);
+      // `([objectpath '/org/freedesktop/secrets/collection/login/10'], @ao [])`
+      // when found; `(@ao [], @ao [])` when the attributes match nothing.
+      if (/objectpath\s+'[^']+'/.test(stdout)) {
+        return account;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Linux Secret Service boolean presence wrapper (`antigravity-unified` first,
+ * then legacy `antigravity`).
+ *
+ * Consumers: the antigravity provider test suite (`antigravity.test.ts` and
+ * `antigravity-credential-store.test.ts`).
  */
 export function hasLinuxSecretServiceCredential(
   run: CredentialStoreCommandRunner = runCredentialStoreCommand,
 ): boolean {
-  const address = getSessionBusAddress();
-  if (!address) return false;
-  try {
-    const stdout = run('gdbus', [
-      'call',
-      '--address', address,
-      '--dest', 'org.freedesktop.secrets',
-      '--object-path', '/org/freedesktop/secrets',
-      '--method', 'org.freedesktop.Secret.Service.SearchItems',
-      `{'service': '${ANTIGRAVITY_KEYCHAIN_SERVICE}', 'username': '${ANTIGRAVITY_KEYCHAIN_ACCOUNT}'}`,
-    ]);
-    // `([objectpath '/org/freedesktop/secrets/collection/login/10'], @ao [])`
-    // when found; `(@ao [], @ao [])` when the attributes match nothing.
-    return /objectpath\s+'[^']+'/.test(stdout);
-  } catch {
-    return false;
+  return detectLinuxSecretServiceCredentialAccount(run) !== null;
+}
+
+/**
+ * Returns which Antigravity account key (`antigravity-unified` or legacy
+ * `antigravity`) is present in the current platform's OS credential store, or
+ * `null` when none exists or credential-store probing is disabled via
+ * `CLOUDCLI_ANTIGRAVITY_SKIP_CREDENTIAL_STORE=1`.
+ *
+ * Consumers: `AntigravityProviderAuth`, `hasStoredAntigravityCredential`, and
+ * `antigravity-credential-store.test.ts`.
+ */
+export function getStoredAntigravityCredentialAccount(
+  accounts: readonly AntigravityKeychainAccount[] = ANTIGRAVITY_KEYCHAIN_ACCOUNTS,
+): AntigravityKeychainAccount | null {
+  if (
+    process.env[SKIP_CREDENTIAL_STORE_ENV] === '1'
+    || LEGACY_SKIP_ENV_VARS.some((name) => process.env[name] === '1')
+  ) {
+    return null;
   }
+  if (process.platform === 'darwin') {
+    return detectMacKeychainCredentialAccount(runCredentialStoreCommand, accounts);
+  }
+  if (process.platform === 'win32') {
+    return detectWindowsCredentialManagerAccount(runCredentialStoreCommand, accounts);
+  }
+  if (process.platform === 'linux') {
+    return detectLinuxSecretServiceCredentialAccount(runCredentialStoreCommand, accounts);
+  }
+  return null;
 }
 
 /**
@@ -161,24 +258,10 @@ export function hasLinuxSecretServiceCredential(
  * `CLOUDCLI_ANTIGRAVITY_SKIP_CREDENTIAL_STORE=1` to force a negative result
  * (test isolation).
  *
- * Consumers: AntigravityProviderAuth, as the credential fallback when the
- * OAuth token file is absent.
+ * Consumers: `antigravity-credential-store.test.ts`.
  */
-export function hasStoredAntigravityCredential(): boolean {
-  if (
-    process.env[SKIP_CREDENTIAL_STORE_ENV] === '1'
-    || LEGACY_SKIP_ENV_VARS.some((name) => process.env[name] === '1')
-  ) {
-    return false;
-  }
-  if (process.platform === 'darwin') {
-    return hasMacKeychainCredential();
-  }
-  if (process.platform === 'win32') {
-    return hasWindowsCredentialManagerCredential();
-  }
-  if (process.platform === 'linux') {
-    return hasLinuxSecretServiceCredential();
-  }
-  return false;
+export function hasStoredAntigravityCredential(
+  accounts: readonly AntigravityKeychainAccount[] = ANTIGRAVITY_KEYCHAIN_ACCOUNTS,
+): boolean {
+  return getStoredAntigravityCredentialAccount(accounts) !== null;
 }

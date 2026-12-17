@@ -71,8 +71,33 @@ export function getAntigravitySettingsPath(): string {
 }
 
 /**
- * Resolves the OAuth token file written by a completed `agy` login — the only
- * file that counts as authenticated. Consumed by the auth provider.
+ * Resolves the `antigravity-unified-session` marker file that unified-login
+ * `agy` builds create under `~/.gemini/antigravity-unified-session` to disable
+ * fallback to legacy `antigravity` credentials (`legacy_fallback_disabled`).
+ * When `CLOUDCLI_ANTIGRAVITY_DATA_DIR` is set, lookup stays inside the
+ * override directory so unit tests never read the host home directory.
+ * Consumed by `antigravity-auth.provider.ts`.
+ */
+export function getAntigravityUnifiedSessionFlagPath(): string {
+  const override = process.env.CLOUDCLI_ANTIGRAVITY_DATA_DIR?.trim();
+  return override
+    ? path.join(override, 'antigravity-unified-session')
+    : path.join(os.homedir(), '.gemini', 'antigravity-unified-session');
+}
+
+/**
+ * Resolves the unified OAuth token file (`antigravity-unified-oauth-token`)
+ * written when current unified-login `agy` builds use file-based token storage.
+ * Consumed by `antigravity-auth.provider.ts`.
+ */
+export function getAntigravityUnifiedOauthTokenPath(): string {
+  return path.join(getAntigravityDataRoot(), 'antigravity-unified-oauth-token');
+}
+
+/**
+ * Resolves the legacy OAuth token file (`antigravity-oauth-token`) written by
+ * pre-unified `agy` builds in file-based token mode. Consumed by
+ * `antigravity-auth.provider.ts`.
  */
 export function getAntigravityOauthTokenPath(): string {
   return path.join(getAntigravityDataRoot(), 'antigravity-oauth-token');

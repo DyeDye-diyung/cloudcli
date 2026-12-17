@@ -13,8 +13,15 @@ import type { IProviderAuth } from '@/shared/interfaces.js';
 import type { CliVersionProbe, ProviderAuthStatus, ProviderQuotaData } from '@/shared/types.js';
 import { extractEmailFromJwt } from '@/shared/utils.js';
 
-import { hasStoredAntigravityCredential } from './antigravity-credential-store.js';
-import { getAntigravityOauthTokenPath } from './antigravity-data-root.js';
+import {
+  getStoredAntigravityCredentialAccount,
+  type AntigravityKeychainAccount,
+} from './antigravity-credential-store.js';
+import {
+  getAntigravityOauthTokenPath,
+  getAntigravityUnifiedOauthTokenPath,
+  getAntigravityUnifiedSessionFlagPath,
+} from './antigravity-data-root.js';
 import { getEngineVersion, tryResolveEnginePath } from './antigravity-engine-path.js';
 import { fetchAntigravityQuota } from './antigravity-quota.provider.js';
 
@@ -121,38 +128,72 @@ function opaqueCredential(): AntigravityTokenInfo {
   };
 }
 
+function readTokenFileIfPresent(tokenFile: string): AntigravityTokenInfo | null {
+  if (!fs.existsSync(tokenFile)) {
+    return null;
+  }
+  try {
+    return parseTokenFile(fs.readFileSync(tokenFile, 'utf8'));
+  } catch {
+    // Unreadable file: present-but-opaque, treated like an unparseable one.
+    return opaqueCredential();
+  }
+}
+
+type StoredCredentialAccountDetector = (
+  accounts?: readonly AntigravityKeychainAccount[],
+) => AntigravityKeychainAccount | null;
+
 /**
  * Reads and classifies the agy OAuth credential. Returns `null` only when agy
  * has no credentials anywhere (never logged in, or the stored credential was
  * removed too).
  *
- * The token file written by a completed `agy` login counts as authenticated;
- * so does a credential-store login (macOS keychain, Windows Credential
- * Manager, or the Linux desktop keyring) when the file is gone, because agy
- * silently refreshes from the store on its next run — and agy 1.5+ on Linux
- * writes the login there only, never to the token file. `installation_id` and
- * `settings.json` are created on first launch regardless of login state, so
- * they must never mark the provider as authenticated.
+ * Current unified-login `agy` builds store credentials under
+ * `antigravity-unified` (OS keyring or `antigravity-unified-oauth-token`) and
+ * write `antigravity-unified-session` (`legacy_fallback_disabled`), while older
+ * builds used `antigravity` (`antigravity-oauth-token`). Active unified keyring
+ * logins take precedence over residual SSH/legacy token files, and once
+ * `antigravity-unified-session` exists on disk, sign-out will not silently fall
+ * back to an ancient `antigravity` slot. `installation_id` and `settings.json`
+ * are created on first launch regardless of login state, so they must never
+ * mark the provider as authenticated.
  */
-function readAntigravityCredential(): AntigravityTokenInfo | null {
-  const tokenFile = getAntigravityOauthTokenPath();
-  if (fs.existsSync(tokenFile)) {
-    try {
-      return parseTokenFile(fs.readFileSync(tokenFile, 'utf8'));
-    } catch {
-      // Unreadable file: present-but-opaque, treated like an unparseable one.
-      return opaqueCredential();
-    }
+function readAntigravityCredential(
+  detectStoredAccount: StoredCredentialAccountDetector = getStoredAntigravityCredentialAccount,
+): AntigravityTokenInfo | null {
+  const unifiedSessionOnly = fs.existsSync(getAntigravityUnifiedSessionFlagPath());
+  const allowedAccounts: readonly AntigravityKeychainAccount[] = unifiedSessionOnly
+    ? ['antigravity-unified']
+    : ['antigravity-unified', 'antigravity'];
+
+  const storedAccount = detectStoredAccount(allowedAccounts);
+  if (storedAccount === 'antigravity-unified') {
+    return opaqueCredential();
   }
 
-  if (hasStoredAntigravityCredential()) {
+  const unifiedFileCred = readTokenFileIfPresent(getAntigravityUnifiedOauthTokenPath());
+  if (unifiedFileCred !== null) {
+    return unifiedFileCred;
+  }
+
+  if (unifiedSessionOnly) {
+    return null;
+  }
+
+  const legacyFileCred = readTokenFileIfPresent(getAntigravityOauthTokenPath());
+  if (legacyFileCred && isCredentialValid(legacyFileCred)) {
+    return legacyFileCred;
+  }
+
+  if (storedAccount === 'antigravity') {
     // Store-only credentials are live but opaque: expiry and email stay
     // inside the item agy owns, and `isCredentialValid` treats an unknown
     // expiry as valid so an existing user is never locked out.
     return opaqueCredential();
   }
 
-  return null;
+  return legacyFileCred;
 }
 
 /**
@@ -172,7 +213,16 @@ function isCredentialValid(credential: AntigravityTokenInfo): boolean {
   return Date.now() < credential.expiresAtMs;
 }
 
+/**
+ * Implements `IProviderAuth` for Antigravity (`agy`).
+ * Consumers: `AntigravityProvider` and the antigravity provider test suite.
+ */
 export class AntigravityProviderAuth implements IProviderAuth {
+  constructor(
+    private readonly detectStoredCredentialAccount: StoredCredentialAccountDetector =
+      getStoredAntigravityCredentialAccount,
+  ) {}
+
   /**
    * CLI version card probe (GET /providers/cli/status). The engine resolver
    * already knows installation and version, so no extra subprocess runs here;
@@ -209,7 +259,7 @@ export class AntigravityProviderAuth implements IProviderAuth {
     }
 
     const version = getEngineVersion();
-    const credential = readAntigravityCredential();
+    const credential = readAntigravityCredential(this.detectStoredCredentialAccount);
     const authenticated = credential !== null && isCredentialValid(credential);
     const expired = credential !== null && !isCredentialValid(credential);
 

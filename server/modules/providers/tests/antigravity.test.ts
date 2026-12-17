@@ -222,14 +222,32 @@ test('Linux Secret Service probe detects an agy keyring login', () => {
       }),
       true,
     );
-    // The address falls back to the runtime directory, and the search is
-    // scoped to agy's own attributes so other Google items cannot match.
+    // The address falls back to the runtime directory, and the search probes
+    // current unified login (`antigravity-unified`) first before falling back
+    // to legacy `antigravity`, scoped to `service=gemini`.
+    assert.equal(calls.length, 1);
     assert.equal(calls[0].command, 'gdbus');
     assert.ok(calls[0].args.includes('--address'));
     assert.ok(calls[0].args.includes('unix:path=/run/user/4242/bus'));
     const search = calls[0].args.at(-1) ?? '';
     assert.match(search, /'service': 'gemini'/);
-    assert.match(search, /'username': 'antigravity'/);
+    assert.match(search, /'username': 'antigravity-unified'/);
+
+    // Legacy `gemini / antigravity` fallback still succeeds when unified is absent.
+    const fallbackCalls: string[] = [];
+    assert.equal(
+      hasLinuxSecretServiceCredential((_command, args) => {
+        const query = args.at(-1) ?? '';
+        fallbackCalls.push(query);
+        return query.includes("'antigravity-unified'")
+          ? '(@ao [], @ao [])'
+          : "([objectpath '/org/freedesktop/secrets/collection/login/11'], @ao [])";
+      }),
+      true,
+    );
+    assert.equal(fallbackCalls.length, 2);
+    assert.match(fallbackCalls[0], /'username': 'antigravity-unified'/);
+    assert.match(fallbackCalls[1], /'username': 'antigravity'/);
 
     // A locked item still means the credential exists.
     assert.equal(
