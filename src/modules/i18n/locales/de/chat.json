@@ -124,6 +124,7 @@
     "technicalDetails": "Technische Details"
   },
   "input": {
+    "routeSessionUnresolved": "Diese Unterhaltung wird noch geladen. Bitte kurz warten oder sie in der Seitenleiste erneut öffnen und dann senden.",
     "placeholder": "/ für Befehle, @ für Dateien eingeben oder {{provider}} etwas fragen...",
     "placeholderDefault": "Nachricht eingeben...",
     "disabled": "Eingabe deaktiviert",
@@ -280,6 +281,14 @@
       "filesNotReverted": "bereits geänderte Dateien werden nicht zurückgesetzt",
       "cancel": "Abbrechen"
     }
+  },
+  "quote": {
+    "reply": "In Antwort zitieren",
+    "replyInNewSession": "In neuer Sitzung zitieren",
+    "copy": "Kopieren",
+    "menuLabel": "Aktionen für markierten Text",
+    "goToSource": "Zur zitierten Nachricht",
+    "untitledSource": "frühere Sitzung"
   },
   "export": {
     "trigger": "Unterhaltung exportieren",

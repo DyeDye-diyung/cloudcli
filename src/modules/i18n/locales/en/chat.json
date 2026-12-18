@@ -156,6 +156,7 @@
     "loading": "Loading…"
   },
   "input": {
+    "routeSessionUnresolved": "This conversation is still loading. Please wait a moment, or reopen it from the sidebar, then send again.",
     "placeholder": "Type / for commands, @ for files, or ask {{provider}} anything...",
     "placeholderDefault": "Type your message...",
     "disabled": "Input disabled",
@@ -384,6 +385,14 @@
     "editAndResend": "Edit and resend",
     "forkFromHere": "Fork from here",
     "answeredBy": "Answered by {{model}}"
+  },
+  "quote": {
+    "reply": "Quote in reply",
+    "replyInNewSession": "Quote in new session",
+    "copy": "Copy",
+    "menuLabel": "Selected text actions",
+    "goToSource": "Go to the quoted message",
+    "untitledSource": "earlier session"
   },
   "export": {
     "trigger": "Export conversation",

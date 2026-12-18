@@ -163,6 +163,7 @@
     "loading": "Yükleniyor…"
   },
   "input": {
+    "routeSessionUnresolved": "Bu konuşma hâlâ yükleniyor. Kısa bir süre bekleyin veya kenar çubuğundan yeniden açıp tekrar gönderin.",
     "placeholder": "Komutlar için /, dosyalar için @ yaz ya da {{provider}}'a her şeyi sor...",
     "placeholderDefault": "Mesajını yaz...",
     "disabled": "Girdi devre dışı",
@@ -383,6 +384,14 @@
     "editAndResend": "Düzenle ve yeniden gönder",
     "forkFromHere": "Buradan çatalla",
     "answeredBy": "{{model}} tarafından yanıtlandı"
+  },
+  "quote": {
+    "reply": "Yanıtta alıntıla",
+    "replyInNewSession": "Yeni oturumda alıntıla",
+    "copy": "Kopyala",
+    "menuLabel": "Seçili metin eylemleri",
+    "goToSource": "Alıntılanan mesaja git",
+    "untitledSource": "önceki oturum"
   },
   "export": {
     "trigger": "Sohbeti dışa aktar",

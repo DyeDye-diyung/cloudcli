@@ -125,6 +125,7 @@
     "technicalDetails": "Détails techniques"
   },
   "input": {
+    "routeSessionUnresolved": "Cette conversation est encore en cours de chargement. Patientez un instant ou rouvrez-la depuis la barre latérale, puis renvoyez.",
     "placeholder": "Tapez / pour les commandes, @ pour les fichiers, ou posez une question à {{provider}}...",
     "placeholderDefault": "Tapez votre message...",
     "disabled": "Saisie désactivée",
@@ -258,6 +259,14 @@
     "permissionHeading": "Comment approuver les actions de {{provider}} ?",
     "permissionCycleHint": "Appuyez sur Tab dans la zone de saisie pour changer de mode",
     "permissionTriggerLabel": "{{mode}} : {{heading}}"
+  },
+  "quote": {
+    "reply": "Citer dans la réponse",
+    "replyInNewSession": "Citer dans une nouvelle session",
+    "copy": "Copier",
+    "menuLabel": "Actions sur le texte sélectionné",
+    "goToSource": "Aller au message cité",
+    "untitledSource": "session précédente"
   },
   "export": {
     "trigger": "Exporter la conversation",

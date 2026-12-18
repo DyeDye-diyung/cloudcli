@@ -36,6 +36,10 @@
 
 领取包装保存在原 JSON 列中，旧版本派发器不能识别。回滚旧版本前须暂停领取并处理未确认的领取记录；没有表结构迁移不代表可以直接切回旧派发器。
 
+### 路由会话未解析时拒发
+
+`/session/<id>` 解析进 `selectedSession` 之前，composer 的 `routeSessionId` 既是草稿作用域的首选（解析完成后 `sessionKey` 与它相等，作用域无缝衔接），也是发送闸门——`handleSubmit`（含在途排队、`/btw`、steer、普通发送）、`executeCommand`、旁问入口（Alt+Enter 汇聚的 `askSideQuestionFromComposer`）在「路由命名了本视图尚未绑定的会话」时一律拒绝，文字留在原地并出错误行（`input.routeSessionUnresolved`）；清空上下文与两个定时面（列表 hook id、提交动作）同规则，未绑定时定时列表隐藏。守卫读 `commandTargetRef`，不依赖重渲染。
+
 ### 一次提交只产生一次发送
 
 从点击发送到消息被后端接收之间存在一段异步窗口：排队请求、以及新会话在 `POST /api/providers/sessions` 里分配 id。窗口期内会话 id 还不存在，因此一次提交被重放就会各自开出一个新会话。以下闸门共同保证"一次提交 = 一个会话 = 一次 run"：
@@ -161,6 +165,10 @@ flowchart TD
   - **可视化呈现**：输入框上方通过 `BackgroundTaskIndicator` 实时展示运行中的后台任务（工具名、命令、动态已用时间）。提交按钮只在停止能起作用、且输入框里没有可以直接发出的内容时显示成停止；会话忙但停不了时保持发送按钮，空输入时禁用，输入内容后点击按排队/后台发送确认对话框规则处理；Claude held-process 阶段输入了内容，点击发送仍直发并行、不弹窗。
   - **完工庆祝防误报**：`useChatRealtimeHandlers` 在收到 `complete` 时，若会话仍有后台等待，则暂不触发完工音效与窗口标题提示；待后台等待解除时统一触发。卡片消失本身不表示汇报回复已结束。
 
+## 会话名播报（通知音后）
+
+通知音的四个播放点（权限批准转变、run 完成、本 fork 的后台任务收尾、`permission_request`）统一走 `src/shared/spokenSessionNames.ts` 的 `playSessionNotification({event, sessionId})`：提示音后按 `speakSessionNames` 偏好（默认关，且被 Sound 开关门控）用浏览器语音读「项目, 会话名」，Web Locks 串行化、5s 重播窗口内不重复同句。会话名只来自事件自带的 sessionId 在 `useProjectsState` 共享的项目列表里的行名（无名字不读占位符）；事件不带 sessionId 时经 store 的 fallback 落到当前查看会话（fork 与上游「宁可不读」的差异：真实服务端事件都带 id，fallback 只服务传输合成帧）。注销/换用户时项目列表撤回，等待中的播报一并丢弃。
+
 ## run 的结束原因（诊断契约）
 
 每个 run 无论怎么结束，都只从 `chat-run-registry.service.ts` 里 `complete` 那一个分支离开，
@@ -242,8 +250,10 @@ flowchart LR
 - 思考块按稳定 id 归组 upsert（`src/modules/chat/utils/sessionThinkingRows.ts`）。
 - 流式文本由 `transcript/StreamingMarkdown.tsx` 渲染：按 `streamingMarkdown.ts` 切"已定稿前缀 + 待定尾块"两段 `MarkdownBody`，前缀字节稳定命中 memo，每 100ms tick 只重解析尾块。
 - **转录是虚拟列表**：`ChatMessagesPane` 用 virtua 的 `Virtualizer` 渲染，只有视口附近的行在 DOM 里；行高由 virtua 实测，估高与真高的差值由它改写滚动偏移吸收。这取代了原先「服务端分页 + `visibleMessageCount` 切片 + 懒挂载占位」三层各管一段、互相错拍的结构——现在「渲染哪些行」只有 `transcriptItems` 一个来源。视口外预渲染余量（`bufferSize`）是 1200px，不用 virtua 默认的 200px：消息行渲染重，iOS 惯性滑动由合成线程推进、一次能走几千 px，余量太小就会划进还没挂载的区域，露出一块空白。另外 virtua 的余量只作用于滚动前进侧——向下读时视口上侧是零余量，行一出视口就被卸载，回滚重读要在慢设备上花数秒重挂载重行。所以 `ChatMessagesPane` 再叠一层**读位保留窗口**：滚动回调里按 virtua 句柄把「当前读位 ±3 个视口」覆盖到的行下标经 `keepMounted` 并入挂载范围（250ms 节流，只推迟卸载不新增挂载），回滚重读时行还在 DOM 里，不再出现空白带。
-- 视口行为归 `hooks/useTranscriptViewport`：贴底跟随、距顶两屏预取旧页、按下标跳转。**只有用户输入能解除贴底**：滚到底部的任何 scroll 都会贴底，离开底部的 scroll 只有落在用户最近一次滚动输入（pane 内的 touchmove/wheel/pointerdown/滚动键，500ms 内，连续滚动续期以覆盖触摸惯性）之后才算数；按住的指针手势（滚动条拖拽）在松开前始终算用户输入，不受 500ms 窗口限制——拖拽的 scroll 自身不带任何可续期的输入事件。scroll 事件晚一帧才到，运行中会话回放时这一帧里又插进新行，旧位置会被误读成“用户上滑”，手机上表现为打开会话停在中间。它不做任何位置补偿——补偿是 virtua 的职责，业务层再补一次只会打架。前插旧页的那一次提交带 `shift`，请求发出时置位、请求结束且该次提交渲染后复位（只按行数复位会在空页时卡住，把下一次追加误当历史）。
+- 视口行为归 `hooks/useTranscriptViewport`：贴底跟随、距顶两屏预取旧页、按下标跳转。底部留白（末行下方 12/16px，活动条可见时 48/56px）由该钩子按 `sm` 断点和活动条可见性统一计算，既作为 `ChatMessagesPane` 内层包装的 `paddingBottom`，也作为 `scrollToIndex(..., { align: 'end', offset })` 的 `offset` 计入贴底距离；virtua 只量滚动容器内容盒，留白若只放在包装 padding 里，`align: 'end'` 会把末行停在浮动活动条背后。留白变化时若仍贴底会重新对齐，用户上滑查看历史时不会抢位。**只有用户输入能解除贴底**：滚到底部的任何 scroll 都会贴底，离开底部的 scroll 只有落在用户最近一次滚动输入（pane 内的 touchmove/wheel/pointerdown/滚动键，500ms 内，连续滚动续期以覆盖触摸惯性）之后才算数；按住的指针手势（滚动条拖拽）在松开前始终算用户输入，不受 500ms 窗口限制——拖拽的 scroll 自身不带任何可续期的输入事件。scroll 事件晚一帧才到，运行中会话回放时这一帧里又插进新行，旧位置会被误读成“用户上滑”，手机上表现为打开会话停在中间。它不做任何位置补偿——补偿是 virtua 的职责，业务层再补一次只会打架。前插旧页的那一次提交带 `shift`，请求发出时置位、请求结束且该次提交渲染后复位（只按行数复位会在空页时卡住，把下一次追加误当历史）。
+- **滚动容器不能被内联 `overflow` 锁死**：virtua 在 iOS 上应用行高修正前，会先把滚动容器瞬时写成 `overflow-y: hidden`，下一个宏任务还原。这次写入不幂等——还原前再应用一次修正，`hidden` 就永久留下，浏览器从此拒绝触摸滚动，程序化滚动不受影响。`ChatMessagesPane` 用 MutationObserver 盯着容器的 `style`：内联 `overflow-y` 为 `hidden` 时隔一个宏任务复查，仍在就清掉。`tests/chatMessagesPaneScrollLock.test.tsx` 用真实 virtua 守着这条路径。
 - 搜索跳转按 `searchTargetLocator.ts` 在**分组后的行**上解析命中下标（-1 即确定性放弃），再交给 `scrollToIndex` 居中；不再需要渲染窗口，也不再有 DOM 查找和多段定时器。分组会折叠工具行、丢弃隐藏行，所以消息下标与行下标不是一回事，定位必须在行空间做。
+- **引用回复复用搜索跳转找源回复**：`SearchTarget` 有 `quote/quotedAt` 变体，定位器在行上按「整引命中 → 时间早于引用回合优先 → 分片覆盖率兜底」匹配，quote 命不中不回退最近时间戳。已加载页上存在**确定源**（整引且早于引用回合）时跳过 `limit:null` 全量拉取；quote 目标的搜索列表额外合并 side questions（store 重推导后合并，不经渲染 memo）。跨会话的引用点击把跳转请求存进 `quoteReply.ts` 的 pending jump（60s TTL、单槽），目标会话的 `selectedSession` 效果打开时消费。引用本身是普通 markdown blockquote，不进草稿存储之外的状态；来源只记录在归属链接的 `/session/<id>` href 里。
 - 工具卡片按 toolId upsert，服务端把引擎的流式参数增量累积成稳定快照再发。
 - `transcript/Markdown.tsx` 对明确的图片链接使用统一图片查看器；本地图片引用按 `useSignedMedia` 的视口规则先批量申请签名探测存在性，明确不存在或不可读的引用渲染为不可点的普通文字，可点引用点击后才加载图片字节。`MarkdownWorkspaceContext` 携带消息所属项目与会话记录的运行工作树；相对路径按工作树根和项目根两处候选探测，工作树命中优先，工作树路径仍由后端既有工作树白名单校验，绝对路径复用 Markdown 图片的读取规则。Markdown 语法树转换只为正文及独立行内代码中的明确图片地址和文件路径补充链接（路径要求含分隔符或带扩展名，含空格的必须路径锚定，纯文本不猜测），跳过代码块、公式和既有链接，不改消息原文。其他工作区文件路径（Markdown 链接与行内代码）经 `usePathExists` 挂载时调用 file-tree 的批量存在性接口探测，可读才在编辑器或文件树中打开；指向服务器本机端口（而页面自身不在那台机器上）的链接改走本机服务代理，机制与安全边界见 [overview.md](./overview.md#认证与安全边界)；其余按普通外链新标签打开。
 - 虚拟化与滚动的硬约束见 [frontend.md](./frontend.md) 的性能守则；端到端闸门是 `scripts/perf/chat-scroll-up-stability.mjs`，它断言屏幕上的行走了多远，而不是 `scrollTop` 变了多少。

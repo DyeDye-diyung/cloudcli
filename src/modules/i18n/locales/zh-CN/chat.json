@@ -219,6 +219,7 @@
     "loading": "加载中…"
   },
   "input": {
+    "routeSessionUnresolved": "这个对话还在加载中。请稍等一下，或从侧边栏重新打开它，然后再发送。",
     "placeholder": "输入 / 调用命令，@ 选择文件，或向 {{provider}} 提问...",
     "placeholderDefault": "输入您的消息...",
     "disabled": "输入已禁用",
@@ -463,6 +464,14 @@
     "dismiss": "移除",
     "unsupported": "该引擎不支持旁路提问。",
     "noSession": "旁路提问需要一个已有的会话；这个会话还没有开始。"
+  },
+  "quote": {
+    "reply": "在回复中引用",
+    "replyInNewSession": "在新会话中引用",
+    "copy": "复制",
+    "menuLabel": "所选文本操作",
+    "goToSource": "跳转到被引用的消息",
+    "untitledSource": "之前的会话"
   },
   "export": {
     "trigger": "导出对话",

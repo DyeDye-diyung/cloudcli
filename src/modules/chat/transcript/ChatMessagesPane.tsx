@@ -4,13 +4,14 @@ import type { RefObject } from 'react';
 import { Virtualizer } from 'virtua';
 import type { VirtualizerHandle } from 'virtua';
 
-import type { AsyncQuestion, ChatMessage, Project, ProjectSession, LLMProvider } from '@/shared/types';
+import type { AsyncQuestion, ChatMessage, Project, ProjectSession, LLMProvider, QuoteReference } from '@/shared/types';
 import { getIntrinsicMessageKey } from '@/modules/chat/utils/messageKeys';
 import { isToolGroupItem } from '@/modules/chat/utils/toolGrouping';
 import type { MessageListItem } from '@/modules/chat/utils/toolGrouping';
 import MessageComponent from '@/modules/chat/transcript/MessageComponent';
 import ToolGroupContainer from '@/modules/chat/transcript/ToolGroupContainer';
 import ChatExportMenu from '@/modules/chat/transcript/ChatExportMenu';
+import QuoteSelectionMenu from '@/modules/chat/transcript/QuoteSelectionMenu';
 import { observeScrollStuck } from '@/shared/diagnostics/scrollScreening';
 import { MarkdownWorkspaceContext } from '@/modules/chat/context/MarkdownWorkspaceContext';
 
@@ -52,8 +53,8 @@ type ChatMessagesPaneProps = {
   transcriptItems: MessageListItem[];
   /** True while the viewed session has an active provider run in flight. */
   isProcessing?: boolean;
-  /** True while ChatComposer's floating activity/stop tab is rendered above the input. */
-  hasActivityIndicator?: boolean;
+  /** Bottom clearance owned by useTranscriptViewport, in px. */
+  bottomClearance: number;
   /** The full transcript, for the export menu. */
   chatMessages: ChatMessage[];
   selectedSession: ProjectSession | null;
@@ -64,6 +65,12 @@ type ChatMessagesPaneProps = {
   editDisabledReason?: string;
   /** Present when the provider supports forking the session from a message. */
   onForkFromMessage?: (message: ChatMessage) => void;
+  /** Puts text selected in a reply into the composer as a quote. */
+  onQuoteInReply: (selectedText: string) => void;
+  /** Starts a new session with the selected text quoted in its composer; absent when one cannot be started from here. */
+  onQuoteInNewSession?: (selectedText: string) => void;
+  /** Goes to the reply a quote in a sent message was taken from. */
+  onOpenQuoteSource: (reference: QuoteReference, message: ChatMessage) => void;
   /** The answers the transcript records for mid-turn questions, keyed by question id. */
   asyncQuestionAnswers?: Map<string, string>;
   /** Question ids whose answer is still on its way; their choices are disabled. */
@@ -128,13 +135,16 @@ function ChatMessagesPane({
   shiftOnPrepend,
   transcriptItems,
   isProcessing = false,
-  hasActivityIndicator = false,
+  bottomClearance,
   chatMessages,
   selectedSession,
   provider,
   onEditMessage,
   editDisabledReason,
   onForkFromMessage,
+  onQuoteInReply,
+  onQuoteInNewSession,
+  onOpenQuoteSource,
   asyncQuestionAnswers,
   answeringAsyncQuestionIds,
   onAnswerAsyncQuestion,
@@ -221,6 +231,33 @@ function ChatMessagesPane({
   useEffect(() => {
     const pane = scrollRef.current;
     return pane ? observeScrollStuck(pane) : undefined;
+  }, [scrollRef]);
+
+  // virtua's iOS momentum workaround writes `overflow-y: hidden` onto the scroll
+  // container inline and restores it on the next macrotask. That write is not
+  // idempotent: if a second row-height correction fires before the first restore
+  // timer runs, the second one captures "hidden" as the value to restore, and
+  // the container is left with `overflow-y: hidden` for good — the browser then
+  // refuses every touch scroll (programmatic scrolling still works) until the
+  // page reloads. Recheck one macrotask after the value becomes "hidden": by
+  // then a legitimate write has already been restored, so whatever is still
+  // there is a leftover and gets cleared.
+  useEffect(() => {
+    const pane = scrollRef.current;
+    if (!pane) return undefined;
+    let recheck: ReturnType<typeof setTimeout> | undefined;
+    const observer = new MutationObserver(() => {
+      if (pane.style.overflowY !== 'hidden') return;
+      clearTimeout(recheck);
+      recheck = setTimeout(() => {
+        if (pane.style.overflowY === 'hidden') pane.style.overflowY = '';
+      }, 0);
+    });
+    observer.observe(pane, { attributes: true, attributeFilter: ['style'] });
+    return () => {
+      observer.disconnect();
+      clearTimeout(recheck);
+    };
   }, [scrollRef]);
 
   // Stable, deterministic keys for the rows rendered this pass.
@@ -326,6 +363,7 @@ function ChatMessagesPane({
             onEditMessage={onEditMessage}
             editDisabledReason={editDisabledReason}
             onForkFromMessage={onForkFromMessage}
+            onOpenQuoteSource={onOpenQuoteSource}
             asyncQuestionAnswers={asyncQuestionAnswers}
             answeringAsyncQuestionIds={answeringAsyncQuestionIds}
             onAnswerAsyncQuestion={onAnswerAsyncQuestion}
@@ -342,6 +380,7 @@ function ChatMessagesPane({
     editDisabledReason,
     onFileOpen,
     onForkFromMessage,
+    onOpenQuoteSource,
     provider,
     rowContext,
     selectedProject,
@@ -384,10 +423,13 @@ function ChatMessagesPane({
       )}
 
       {/* Keep bottom clearance inside the scrollable content so the flex-1 scroll
-          container can shrink down to 0px on cramped mobile keyboard viewports. */}
-      <div className={`mx-auto w-full chat-transcript-width px-4 ${
-        hasActivityIndicator ? 'pb-12 sm:pb-14' : 'pb-3 sm:pb-4'
-      }`}>
+          container can shrink down to 0px on cramped mobile keyboard viewports.
+          The hook also feeds the same value to virtua's end-alignment offset,
+          since virtua's viewport cannot see this wrapper's padding. */}
+      <div
+        className="mx-auto w-full chat-transcript-width px-4"
+        style={{ paddingBottom: bottomClearance }}
+      >
         <MarkdownWorkspaceContext.Provider value={markdownWorkspace}>
           <Virtualizer
             ref={virtualizerRef}
@@ -402,6 +444,12 @@ function ChatMessagesPane({
           </Virtualizer>
         </MarkdownWorkspaceContext.Provider>
       </div>
+
+      <QuoteSelectionMenu
+        containerRef={scrollRef}
+        onQuoteInReply={onQuoteInReply}
+        onQuoteInNewSession={onQuoteInNewSession}
+      />
     </div>
   );
 }

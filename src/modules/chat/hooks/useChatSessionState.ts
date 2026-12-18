@@ -10,14 +10,15 @@ import { authenticatedFetch } from '@/shared/api';
 import type { ChatMessage } from '@/shared/types';
 import { createMessageHistoryRefreshCoordinator } from '@/modules/chat/utils/messageHistoryRefreshCoordinator';
 import { mergeSideQuestions } from '@/modules/chat/utils/sideQuestions';
-import { useSideQuestions } from '@/modules/chat/hooks/useSideQuestions';
+import { sideQuestionStore, useSideQuestions } from '@/modules/chat/hooks/useSideQuestions';
 import type { DiffCalculator } from '@/shared/types';
 import { createCachedDiffCalculator } from '@/modules/chat/utils/messageTransforms';
 
 import { normalizedToChatMessages } from '@/modules/chat/hooks/useChatMessages';
 import { useTranscriptViewport } from '@/modules/chat/hooks/useTranscriptViewport';
 import { groupConsecutiveTools } from '@/modules/chat/utils/toolGrouping';
-import { findSearchTargetIndex } from '@/modules/chat/utils/searchTargetLocator';
+import { findSearchTargetIndex, hasCertainQuoteSource } from '@/modules/chat/utils/searchTargetLocator';
+import { takePendingQuoteJump } from '@/modules/chat/utils/quoteReply';
 
 /** How long a search hit stays flashed after the jump lands. */
 const SEARCH_HIGHLIGHT_DURATION_MS = 4000;
@@ -41,6 +42,8 @@ type UseChatSessionStateArgs = {
   sessionStore: SessionStore;
   /** Grouping folds hidden reasoning rows away, so it decides the row count. */
   showThinking: boolean;
+  /** Mirrors the composer: approval UI hides its floating activity/stop tab. */
+  hasPendingPermissions?: boolean;
 }
 
 /** One context-window reading together with the session it belongs to. */
@@ -132,6 +135,7 @@ export function useChatSessionState({
   statusCheckSentAtRef,
   sessionStore,
   showThinking,
+  hasPendingPermissions = false,
 }: UseChatSessionStateArgs) {
   const { t } = useTranslation('chat');
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(selectedSession?.id || null);
@@ -162,7 +166,13 @@ export function useChatSessionState({
    * so the viewport re-arms its stick to the bottom.
    */
   const [viewportResetSignal, setViewportResetSignal] = useState(0);
-  const [searchTarget, setSearchTarget] = useState<{ timestamp?: string; uuid?: string; snippet?: string } | null>(null);
+  const [searchTarget, setSearchTarget] = useState<{
+    timestamp?: string;
+    uuid?: string;
+    snippet?: string;
+    quote?: string;
+    quotedAt?: ChatMessage['timestamp'];
+  } | null>(null);
   const searchScrollActiveRef = useRef(false);
   const isLoadingMoreRef = useRef(false);
   const allMessagesLoadedRef = useRef(false);
@@ -251,6 +261,9 @@ export function useChatSessionState({
       background: backgroundTasks.length > 0,
       canInterrupt: backgroundCanInterrupt,
     } : processingActivity;
+  // Mirrors ChatComposer's visibility check so the transcript reserves the same
+  // bottom clearance for the floating activity/stop tab.
+  const hasActivityIndicator = Boolean(sessionActivity && !hasPendingPermissions);
   const isProcessing = sessionActivity !== null;
   const canAbortSession = isProcessing && sessionActivity.canInterrupt;
   // A reply in flight always holds a new message back. Background work does
@@ -568,6 +581,7 @@ export function useChatSessionState({
   const {
     scrollRef,
     virtualizerRef,
+    bottomClearance,
     isUserScrolledUp,
     shiftOnPrepend,
     handleScroll,
@@ -581,6 +595,7 @@ export function useChatSessionState({
     rowCount: transcriptItems.length,
     onLoadOlder: loadOlderMessages,
     resetSignal: viewportResetSignal,
+    hasActivityIndicator,
   });
 
   // Reset scroll state on session change. A search jump owns the viewport, so
@@ -752,6 +767,15 @@ export function useChatSessionState({
         snippet: targetSnippet,
         timestamp: typeof targetTimestamp === 'string' ? targetTimestamp : undefined,
       });
+      return;
+    }
+
+    // A quote whose source is in this session was clicked in another one; the
+    // jump was left waiting for this session to open.
+    const pendingQuoteJump = takePendingQuoteJump(selectedSession?.id);
+    if (pendingQuoteJump) {
+      searchScrollActiveRef.current = true;
+      setSearchTarget(pendingQuoteJump);
     }
   }, [selectedSession]);
 
@@ -763,11 +787,20 @@ export function useChatSessionState({
     setSearchTarget(null);
 
     const scrollToTarget = async () => {
+      // A quote is usually taken from a reply still on screen, so the loaded
+      // page is tried first; a search hit can be anywhere and always needs
+      // the whole transcript. Only a row that says all of the quote settles
+      // it: one that shares a part of it may be standing in for the real
+      // source further back.
+      const isLoadedQuoteSource = hasCertainQuoteSource(
+        groupConsecutiveTools(chatMessages, showThinking),
+        target,
+      );
       // The sidebar can point anywhere in the transcript. Hydrate the full
       // history into the store first, but render only the window that covers
       // the hit — committing the whole transcript to reach one row was the
       // most expensive thing the pane could do.
-      if (!allMessagesLoadedRef.current && selectedSession && selectedProject) {
+      if (!allMessagesLoadedRef.current && !isLoadedQuoteSource && selectedSession && selectedProject) {
         try {
           const slot = await sessionStore.fetchFromServer(selectedSession.id, {
             limit: null,
@@ -798,7 +831,20 @@ export function useChatSessionState({
         return;
       }
       const messages = normalizedToChatMessages(sessionStore.getMessages(sessionId));
-      const items = groupConsecutiveTools(messages, showThinking);
+      // A side question's answer can be quoted too, and the store holds only
+      // the session's own turns. They are merged in here, the way the
+      // transcript will draw them, rather than taken from `chatMessages`:
+      // that list predates the fetch above and leaves out the side questions
+      // older than the page that was loaded then. One list also lets a reply
+      // that says the whole quote win over one that shares a part of it,
+      // whichever of the two kinds each is.
+      const searchedMessages = target.quote !== undefined
+        ? mergeSideQuestions(messages, sideQuestionStore.forSession(sessionId), {
+          hasOlder: !allMessagesLoadedRef.current,
+          failedText: t('sideQuestion.failed', { defaultValue: 'The side question failed.' }),
+        })
+        : messages;
+      const items = groupConsecutiveTools(searchedMessages, showThinking);
       const targetIndex = findSearchTargetIndex(items, target);
       if (targetIndex < 0) {
         // A miss is knowable from the data: decline instead of the old
@@ -819,6 +865,15 @@ export function useChatSessionState({
     scrollToTarget();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatMessages.length, isActive, isLoadingSessionMessages, searchTarget]);
+
+  // Scrolls to the reply a quote in a later turn was taken from, and flashes
+  // it. Goes through the search jump because it needs the same things: the
+  // rest of the transcript when the reply is on an older page, a window wide
+  // enough to render it, and no scroll at all when nothing matches.
+  const revealQuoteSource = useCallback((quote: string, quotedAt?: ChatMessage['timestamp']) => {
+    searchScrollActiveRef.current = true;
+    setSearchTarget({ quote, quotedAt });
+  }, []);
 
   const refreshTokenUsage = useCallback(async (sessionIdToFetch?: string) => {
     const sid = sessionIdToFetch || activeSessionIdRef.current;
@@ -970,9 +1025,11 @@ export function useChatSessionState({
     createDiff,
     scrollRef,
     virtualizerRef,
+    bottomClearance,
     shiftOnPrepend,
     handleScroll,
     stickToBottom,
     requestLatestMessages,
+    revealQuoteSource,
   };
 }

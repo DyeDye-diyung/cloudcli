@@ -127,6 +127,7 @@
     "loading": "로딩 중…"
   },
   "input": {
+    "routeSessionUnresolved": "이 대화는 아직 불러오는 중입니다. 잠시 기다리거나 사이드바에서 다시 연 뒤 전송하세요.",
     "placeholder": "/를 입력하여 명령어, @를 입력하여 파일, 또는 {{provider}}에게 무엇이든 물어보세요...",
     "placeholderDefault": "메시지를 입력하세요...",
     "disabled": "입력 비활성화",
@@ -275,6 +276,14 @@
       "filesNotReverted": "이미 변경된 파일은 되돌리지 않습니다",
       "cancel": "취소"
     }
+  },
+  "quote": {
+    "reply": "답장에 인용",
+    "replyInNewSession": "새 세션에서 인용",
+    "copy": "복사",
+    "menuLabel": "선택한 텍스트 작업",
+    "goToSource": "인용된 메시지로 이동",
+    "untitledSource": "이전 세션"
   },
   "export": {
     "trigger": "대화 내보내기",
