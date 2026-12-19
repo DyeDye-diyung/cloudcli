@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, realpath, rm, symlink, unlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, realpath, rename, rm, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -58,9 +58,14 @@ test('non-image files, asset traversal and cross-directory asset symlinks cannot
 test('replacing an image after inspection cannot return replacement bytes; destroying a read stream closes its descriptor', async () => {
   await fixture(async ({ files, assets }) => {
     const filePath = path.join(assets, 'a.png');
+    const stagedReplacementPath = path.join(assets, 'a.replacement.png');
     await writeFile(filePath, 'ORIGINAL');
     const inspected = await files.resolveMedia({ kind: 'asset', filename: 'a.png' });
-    await unlink(filePath); await writeFile(filePath, 'REPLACED');
+    // Stage before atomic rename so the original inode stays allocated while the
+    // replacement inode is created; direct unlink+writeFile of equal byte size can
+    // reuse the freed inode within the same 4ms Linux ext4 coarse mtime tick.
+    await writeFile(stagedReplacementPath, 'REPLACED');
+    await rename(stagedReplacementPath, filePath);
     await assert.rejects(files.openMedia(inspected), (error: unknown) => error instanceof AppError && error.statusCode === 409);
     const current = await files.resolveMedia({ kind: 'asset', filename: 'a.png' });
     const stream = await files.openMedia(current);
