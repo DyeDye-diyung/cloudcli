@@ -7,7 +7,7 @@ import spawn from 'cross-spawn';
 
 import { appConfigDb } from '@/modules/database/index.js';
 import { providerMcpService } from '@/modules/providers/index.js';
-import { cloudcliStatePath, getModuleDirectory } from '@/shared/utils.js';
+import { cloudcliStatePath, getModuleDirectory, resolveStableNodeExecPath } from '@/shared/utils.js';
 
 import { getBrowserUseRuntime } from './browser-use-runtime.js';
 import { resolveBrowserPlaywright } from './browser-use-playwright.js';
@@ -204,7 +204,7 @@ function getMcpCommand(): { command: string; args: string[] } {
   const mcpScriptPath = path.join(__dirname, 'browser-use-mcp.js');
   if (fs.existsSync(mcpScriptPath)) {
     return {
-      command: process.execPath,
+      command: resolveStableNodeExecPath(),
       args: [mcpScriptPath],
     };
   }

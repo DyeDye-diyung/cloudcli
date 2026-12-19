@@ -180,7 +180,8 @@ export type SessionSlot = {
 const EMPTY: NormalizedMessage[] = [];
 const SESSION_HISTORY_REQUEST_TIMEOUT_MS = 30_000;
 const STALE_THRESHOLD_MS = 30_000;
-const MAX_LIVE_OVERLAY_ROWS = 500;
+/** Nested rows a live overlay keeps (see `shedNestedOverlayRows`); the turn's own rows do not count. */
+const MAX_LIVE_NESTED_ROWS = 500;
 const MAX_EPHEMERAL_NOTICES = 50;
 const MAX_SETTLE_ATTEMPTS = 3;
 const REPLAY_BACKLOG_TIMEOUT_MS = 3_000;
@@ -872,6 +873,66 @@ function mergeTailAppend(
   return [...prunedServer, ...extra];
 }
 
+/**
+ * Whether a live row hangs off one of the turn's calls rather than being a row
+ * of the turn itself: a subagent's step names the call that spawned it, a
+ * background task's event the call that launched the task.
+ */
+function isNestedOverlayRow(row: NormalizedMessage): boolean {
+  return isSubagentStep(row) || row.kind === 'task_status';
+}
+
+/** A task's events fold in order, so a newer event of the same kind supersedes an older one. */
+function taskEventKey(row: NormalizedMessage): string {
+  return `${row.taskId ?? row.toolUseId ?? row.id}\u0000${row.event ?? ''}`;
+}
+
+/**
+ * Bounds a live overlay by shedding its oldest droppable nested rows past
+ * `MAX_LIVE_NESTED_ROWS`.
+ *
+ * The turn's own rows are never shed. In `full_turn` the overlay is the only
+ * source that draws them — persisted rows after the anchor stay hidden until
+ * the turn settles — so a dropped row vanished from the transcript, and a long
+ * turn running workflows, whose agents stream thousands of steps and progress
+ * events, lost its whole beginning. A task's newest event of each kind is kept
+ * as well and does not count toward the cap: its card reads the task's state
+ * from it, and many protected events can push the kept nested total past the
+ * cap. Only droppable nested rows count, so the newest 500 of them survive and
+ * every shed row has at least 500 newer nested rows after it.
+ */
+function shedNestedOverlayRows(rows: NormalizedMessage[]): NormalizedMessage[] {
+  const newestTaskEvents = new Map<string, NormalizedMessage>();
+  for (const row of rows) {
+    if (row.kind === 'task_status') {
+      newestTaskEvents.set(taskEventKey(row), row);
+    }
+  }
+  const isProtectedTaskEvent = (row: NormalizedMessage) =>
+    row.kind === 'task_status' && newestTaskEvents.get(taskEventKey(row)) === row;
+
+  let excess = -MAX_LIVE_NESTED_ROWS;
+  for (const row of rows) {
+    if (isNestedOverlayRow(row) && !isProtectedTaskEvent(row)) {
+      excess += 1;
+    }
+  }
+  if (excess <= 0) {
+    return rows;
+  }
+
+  return rows.filter((row) => {
+    if (!isNestedOverlayRow(row) || isProtectedTaskEvent(row)) {
+      return true;
+    }
+    if (excess <= 0) {
+      return true;
+    }
+    excess -= 1;
+    return false;
+  });
+}
+
 function computeMerged(slot: SessionSlot): NormalizedMessage[] {
   const { serverMessages, liveOverlay, ephemeralNotices, hasMore } = slot;
   let core: NormalizedMessage[];
@@ -1230,6 +1291,12 @@ export class SessionTimelineStore {
       isBackgroundReport: boolean;
       rows?: NormalizedMessage[];
       runId?: string;
+      /**
+       * Set when the anchor came from the server's `chat_subscribed` ack: the
+       * row it names was persisted before the turn began, whether or not this
+       * page's own history fetch has landed yet.
+       */
+      anchorPersistedAtStart?: boolean;
     },
   ): LiveTurnOverlay {
     const ownership: LiveTurnOwnership =
@@ -1240,7 +1307,7 @@ export class SessionTimelineStore {
       rows: opts.rows ?? EMPTY,
       ownership,
       baseServerRowId: opts.baseServerRowId,
-      hadServerHistoryAtStart: slot.serverMessages.length > 0,
+      hadServerHistoryAtStart: opts.anchorPersistedAtStart === true || slot.serverMessages.length > 0,
       phase: 'running',
       settleAttempts: 0,
       isBackgroundReport: opts.isBackgroundReport,
@@ -1285,6 +1352,11 @@ export class SessionTimelineStore {
         baseServerRowId: ctx.baseRowId,
         isBackgroundReport: false,
         runId: ctx.runId,
+        // A refreshed tab's ack and replay routinely beat its history fetch.
+        // Judging by the still-empty slot would make a turn longer than one
+        // page fall back to `tail_append` once the page lands, drawing the
+        // replayed turn a second time beneath its persisted rows.
+        anchorPersistedAtStart: typeof ctx.baseRowId === 'string',
       });
       return slot.liveOverlay;
     }
@@ -1303,10 +1375,9 @@ export class SessionTimelineStore {
   }
 
   private commitOverlayRows(slot: SessionSlot, overlay: LiveTurnOverlay, rows: NormalizedMessage[]): void {
-    const bounded = rows.length > MAX_LIVE_OVERLAY_ROWS ? rows.slice(-MAX_LIVE_OVERLAY_ROWS) : rows;
     slot.liveOverlay = {
       ...overlay,
-      rows: bounded,
+      rows: shedNestedOverlayRows(rows),
     };
   }
 

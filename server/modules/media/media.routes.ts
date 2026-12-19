@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 
 import express from 'express';
@@ -13,10 +14,22 @@ const sourceSchema = z.discriminatedUnion('kind', [
   z.object({ id: text, kind: z.literal('project'), projectId: text, path: text }).strict(),
   z.object({ id: text, kind: z.literal('external'), path: text, projectId: text.optional(), projectFallback: z.boolean().optional() }).strict(),
 ]);
+const downloadSchema = z.object({
+  file: sourceSchema,
+  name: z.string().min(1).max(255).regex(/^[^/\\\u0000-\u001f\u007f]+$/).optional(),
+}).strict();
 const batchSchema = z.object({ files: z.array(sourceSchema).min(1).max(50) }).strict()
   .refine(({ files }) => new Set(files.map(({ id }) => id)).size === files.length);
 
 type ByteRange = { start: number; end: number };
+
+type SigningRequest = express.Request & { user?: { id?: string | number }; authExpiresAt?: number };
+
+/** Reads the authenticate middleware's user id and auth expiry off a signing route request. */
+function signingAuth(request: express.Request): { userId: string | null; authExpiresAt?: number } {
+  const { user, authExpiresAt } = request as SigningRequest;
+  return { userId: user?.id === undefined ? null : String(user.id), authExpiresAt };
+}
 
 /**
  * 解析单区间 `Range` 请求头（`bytes=start-end` 或后缀 `bytes=-N`），收敛到文件内的闭区间。
@@ -57,17 +70,29 @@ export function createMediaRouter(service: ReturnType<typeof createMediaTicketSe
     response.setHeader('Cache-Control', 'no-store');
     const parsed = batchSchema.safeParse(request.body);
     if (!parsed.success) { response.status(400).json({ error: 'Invalid media batch' }); return; }
-    const authenticated = request as typeof request & { user?: { id?: string | number }; authExpiresAt?: number };
-    if (authenticated.user?.id === undefined) { response.sendStatus(401); return; }
+    const { userId, authExpiresAt } = signingAuth(request);
+    if (userId === null) { response.sendStatus(401); return; }
     try {
-      response.json({ files: await service.issueBatch(String(authenticated.user.id), parsed.data.files, authenticated.authExpiresAt) });
+      response.json({ files: await service.issueBatch(userId, parsed.data.files, authExpiresAt) });
     } catch (error) { fail(error, response); }
   });
-  signed.get('/signed', async (request, response) => {
+  signing.post('/download-url', authenticate, async (request, response) => {
+    response.setHeader('Cache-Control', 'no-store');
+    const parsed = downloadSchema.safeParse(request.body);
+    if (!parsed.success) { response.status(400).json({ error: 'Invalid download request' }); return; }
+    const { userId, authExpiresAt } = signingAuth(request);
+    if (userId === null) { response.sendStatus(401); return; }
+    try {
+      const [result] = await service.issueBatch(userId, [parsed.data.file], authExpiresAt, { name: parsed.data.name });
+      response.status('status' in result ? result.status : 200).json(result);
+    } catch (error) { fail(error, response); }
+  });
+  signed.get(['/signed', '/download'], async (request, response) => {
     response.setHeader('Cache-Control', 'no-store');
     if (typeof request.query.ticket !== 'string' || request.query.ticket.length > 32_768) { response.sendStatus(403); return; }
     try {
-      const file = await service.read(request.query.ticket);
+      const download = request.path.toLowerCase().replace(/\/$/, '') === '/download';
+      const file = await service.read(request.query.ticket, download);
       response.setHeader('Content-Type', file.contentType);
       response.setHeader('X-Content-Type-Options', 'nosniff');
       response.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
@@ -76,7 +101,7 @@ export function createMediaRouter(service: ReturnType<typeof createMediaTicketSe
       // The global /api no-store middleware sets Pragma too; clear it so the
       // media route's own Cache-Control is the only caching directive.
       response.removeHeader('Pragma');
-      response.setHeader('Cache-Control', `private, max-age=${MEDIA_CACHE_SECONDS}`);
+      response.setHeader('Cache-Control', download ? 'no-store, no-transform' : `private, max-age=${MEDIA_CACHE_SECONDS}`);
       response.setHeader('ETag', file.etag);
       response.setHeader('Accept-Ranges', 'bytes');
       if (request.fresh) { response.status(304).end(); return; }
@@ -90,6 +115,11 @@ export function createMediaRouter(service: ReturnType<typeof createMediaTicketSe
       }
       // 打开文件时再次核对身份，避免检查与打开之间目标被替换。
       const stream = await file.open(range ?? undefined);
+      if (download) {
+        const filename = file.source.kind === 'asset' ? file.source.filename : path.basename(file.source.path);
+        response.attachment(file.downloadName ?? filename);
+        response.setHeader('Content-Type', file.contentType);
+      }
       if (range) {
         response.status(206);
         response.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${file.size}`);

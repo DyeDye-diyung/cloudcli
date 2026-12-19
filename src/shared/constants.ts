@@ -116,19 +116,6 @@ export const DEFAULT_EFFORT_VALUE = 'default';
 
 // ---------------------------
 
-//----------------- FILE UPLOAD LIMITS ------------
-
-/** Largest single file the upload endpoint accepts, in megabytes. Source of truth for the two derived limits below. */
-export const MAX_FILE_UPLOAD_SIZE_MB = 200;
-
-/** `MAX_FILE_UPLOAD_SIZE_MB` in bytes, for comparing against `File.size` before uploading. */
-export const MAX_FILE_UPLOAD_SIZE_BYTES = MAX_FILE_UPLOAD_SIZE_MB * 1024 * 1024;
-
-/** Human-readable form of the size limit, shown in the file tree header and in upload errors. */
-export const MAX_FILE_UPLOAD_SIZE_LABEL = `${MAX_FILE_UPLOAD_SIZE_MB}MB`;
-
-// ---------------------------
-
 //----------------- LARGE FILE OPEN LIMITS ------------
 
 /** Files above this size ask before opening in the editor: loading a document this big stalls the pane, so the dialog offers a direct download instead. */
@@ -298,3 +285,23 @@ export const SCHEDULED_JOB_ROTATE_AFTER_DAYS_OPTIONS = [0, 1, 3, 7, 14, 30];
  * the layer is all that Escape does.
  */
 export const ESCAPE_LAYER_SELECTOR = '[data-escape-layer], [aria-modal="true"], [role="menu"]';
+
+// ---------------------------
+
+//----------------- PLUGIN LOCALIZATION ------------
+
+/** Links installed manifest IDs to the settings resource shared by recommendation cards and tab labels. */
+export const PLUGIN_TRANSLATION_KEYS = {
+  'project-stats': 'starterPlugin',
+  'web-terminal': 'terminalPlugin',
+  'workspace-scheduled-prompts': 'scheduledPromptPlugin',
+  'prism': 'prismCloudCLI',
+  'session-manager': 'sessionManagerPlugin',
+  'token-cost-calculator': 'tokenCostCalculatorPlugin',
+  'task-queue': 'taskQueuePlugin',
+  'claude-github-issue': 'githubIssuesBoardPlugin',
+  'claude-usage': 'claudeUsagePlugin',
+  'codex-usage': 'codexUsagePlugin',
+  'glm-usage': 'glmUsagePlugin',
+  'agent-monitor': 'agentMonitorPlugin',
+} as const;

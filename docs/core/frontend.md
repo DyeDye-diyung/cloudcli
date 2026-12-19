@@ -10,6 +10,8 @@
 
 React 18 + TypeScript + Vite 7（`vite.config.js`，别名 `@` → `src/`，`@shared` → 仓库根 `shared/`），测试 vitest，i18n 用 react-i18next。入口 `src/main.tsx` → `src/App.tsx`：两个工作区路由 `/` 与 `/session/:sessionId`，Context 挂载顺序也在 `App.tsx`。
 
+侧栏首次打开设置时通过 `React.lazy` 加载设置弹窗，`Suspense` 只包住该弹窗。设置页依赖插件面板，插件又通过工作区引用侧栏。保留这处动态导入可避免 `module-plugins` 和 `module-settings` 互相静态导入。
+
 ## 全局状态分层
 
 | Context | 文件 | 管什么 |
@@ -21,6 +23,7 @@ React 18 + TypeScript + Vite 7（`vite.config.js`，别名 `@` → `src/`，`@sh
 | `ProjectsStateContext` | `src/modules/project-workspace/context/ProjectsStateContext.tsx` | 项目/会话列表（消费 `session_upserted` 等侧边栏 WS 帧） |
 | `PermissionContext` | `src/modules/chat/context/PermissionContext.tsx` | 聊天权限批准 |
 | `PluginsContext` | `src/modules/plugins/context/PluginsContext.tsx` | 插件 |
+| `DownloadContext` | `src/modules/downloads/context/DownloadContext.ts` | 下载请求入口 `(source, name)`；下载模块所有，共享查看器与各业务入口经 `@/modules/downloads` barrel 消费 |
 
 聊天消息**不走 Context**：走 `SessionTimelineStore`（框架无关）+ `useSessionStore` 适配器，见 [chat.md](./chat.md) 的四层结构。
 
@@ -208,9 +211,11 @@ HTML、PDF 导出通过 assets API 顺序读取引用的资源并内嵌 data URL
 
 签名元数据不缓存，图片响应允许浏览器保存：max-age 窗口内直接复用缓存，过期后以 ETag 再验证；普通鉴权 API 继续使用 `no-store`，图片响应不带令牌刷新头。签名即将过期时，新的读取和保存操作按需续签；已显示图片不定时更换地址。图片加载失败最多自动续签一次，错误不无限重试。换引用或卸载后的异步结果不能更新旧组件；账号切换、退出登录和会话失效会使缓存及旧请求结果失效。
 
-统一查看器保留浏览器加载方式，下载或分享时才按需读取 Blob。上传前本地预览、导出嵌入图片以及 PDF 预览保留各自的 Blob 生命周期；编辑器里的音视频预览不走 Blob，由签名 URL 直读。媒体 URL 不持久化；注销不能清除已下载的媒体字节。
+工作区的服务端文件通过 `DownloadContext` 把来源和显示名交给登录态内的 `DownloadHost`，预览或 Tab 卸载不会销毁任务。桌面浏览器走签名附件直连原生下载；移动端 / iOS PWA 自动入队串行下载，支持 OPFS 时流式写入私有文件系统（优先可写流，旧 WebKit 由 Worker 逐块写入），完成后通过非阻塞提示和底部抽屉提供统一的「保存」入口（支持文件分享时唤起系统分享面板，否则回退 Blob 链接，保存后保留任务供重复操作），并为大文件与失败态提供「浏览器直接下载」兜底。移除任务、清空已完成或退出时释放临时文件，启动时通过 Web Locks 跳过其他窗口仍在使用的文件。
 
-全屏查看器与编辑器图片预览共用 `ImageViewerSurface` 的底部信息栏。分辨率来自浏览器解码后的 `naturalWidth`、`naturalHeight`，按图片源隔离，缩放不改变它。入口单独传入原始路径，信息栏不把临时签名地址当文件路径；复制复用公共剪贴板工具，路径保留手动选择能力。
+上传前本地预览、导出嵌入图片以及 PDF 预览保留各自的 Blob 生命周期；编辑器里的音视频预览不走 Blob，由签名 URL 直读。媒体 URL 不持久化；注销不能清除已下载的媒体字节。
+
+全站图片预览（聊天、Markdown 预览、流程图、文件树、下载管理与代码编辑器）统一使用 `UnifiedImageViewer` 的主题化外壳（`bg-background`），支持弹窗（`createPortal`、`z-[9999]`、桌面居中/可全屏）与编辑器侧栏 `inline` 两种挂载方式。头部展示文件名、截断路径、复制按钮和统一工具栏（缩放、下载、非 SVG/非 `data:` 新标签页打开、桌面弹窗全屏、关闭）；`ImageViewerSurface` 以 `hideFooterPath` 仅在底部保留分辨率行。分辨率来自浏览器解码后的 `naturalWidth`、`naturalHeight`，按图片源隔离，缩放不改变它。入口单独传入原始路径，不把临时签名地址、`blob:` 或 `data:` 当文件路径；复制复用公共剪贴板工具，失败时在状态条中展示完整路径供手动选择。
 
 聊天正文的图片地址识别共用 `isImageReference`，仅判断明确图片扩展名及可用的地址形式，不读取文件；本地权限仍由图片签名入口校验。
 

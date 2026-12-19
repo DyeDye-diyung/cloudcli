@@ -2866,3 +2866,105 @@ test('P1-3: a >1-page turn whose opening user prompt scrolled off the newest pag
   assert.equal(store.getSessionSlot(SESSION_ID)?.liveOverlay, null, 'must not wedge when opening prompt scrolled off the newest page');
   assert.deepEqual(store.getMessages(SESSION_ID).map((row) => row.id), ['srv_tool_200', 'srv_final_201']);
 });
+
+test('a refreshed tab whose replay beats its history fetch does not redraw a turn longer than one page', async () => {
+  // The running turn's persisted rows fill the newest page, so the row the
+  // turn started after is on an older page. Live tool ids differ from the
+  // persisted ones (Antigravity ACP), so nothing dedupes them in `tail_append`.
+  const persistedTool = msg(10, {
+    id: 'srv_tool_10', provider: 'antigravity', kind: 'tool_use', role: undefined, content: undefined,
+    toolId: 'step_10', toolName: 'run_command', toolInput: { CommandLine: 'ls' },
+  });
+  const persistedReply = msg(12, { id: 'srv_reply_12', provider: 'antigravity', role: 'assistant', content: 'first report of the turn' });
+
+  const store = new SessionTimelineStore({
+    fetchPage: scriptedFetcher([
+      { params: TAIL_PAGE, page: { messages: [persistedTool, persistedReply], total: 40, hasMore: true } },
+    ]),
+  });
+
+  const frame = (seq: number, body: Record<string, unknown>) => store.applyServerEvent({
+    sessionId: SESSION_ID, provider: 'antigravity', seq, streamEpoch: 'epoch-1', ...body,
+  } as never);
+  store.applyServerEvent({
+    kind: 'chat_subscribed',
+    sessionId: SESSION_ID,
+    isProcessing: true,
+    lastSeq: 4,
+    streamEpoch: 'epoch-1',
+    replayFromSeq: 1,
+    replayAfterSeq: 0,
+    activeRunId: 'run-1',
+    activeRunBaseRowId: 'srv_before_turn',
+    replayCompleteForCurrentRun: true,
+    stale: false,
+    pendingPermissions: [],
+    timestamp: new Date(BASE_TIME).toISOString(),
+  } as never);
+  frame(1, { kind: 'tool_use', id: 'live_tool', toolId: 'acp_call_1', toolName: 'run_command', toolInput: { CommandLine: 'ls' } });
+  frame(2, { kind: 'tool_result', id: 'live_tool_result', toolId: 'acp_call_1', content: 'ok' });
+  frame(3, { kind: 'stream_delta', id: 'vol_1', content: 'first report of the turn' });
+  frame(4, { kind: 'stream_end', id: 'vol_2' });
+
+  // History lands only now, after the whole replay.
+  await store.fetchFromServer(SESSION_ID, TAIL_PAGE);
+
+  const rows = store.getMessages(SESSION_ID);
+  assert.deepEqual(
+    rows.map((row) => row.kind),
+    ['tool_use', 'tool_result', 'text'],
+    'the turn must be drawn once, from the replay, ending on its reply',
+  );
+  assert.equal(rows.filter((row) => row.kind === 'tool_use').length, 1, 'the persisted copy of the call must stay hidden behind the overlay');
+});
+
+test('a long turn keeps its own rows when subagent steps and task events overflow the live overlay', async () => {
+  // A turn running workflows streams far more nested rows (agent steps, task
+  // progress) than rows of its own. Shedding by age alone pushed the prompt
+  // and every early call out of the overlay, the only source that draws a
+  // running `full_turn` turn, and the persisted page could not bring them back.
+  const store = new SessionTimelineStore({
+    fetchPage: scriptedFetcher([
+      {
+        params: TAIL_PAGE,
+        page: { messages: [msg(900, { id: 'srv_mid_turn', role: 'assistant', content: 'persisted mid-turn' })], total: 400, hasMore: true },
+      },
+    ]),
+  });
+  const streamedIds: string[] = [];
+  const frame = (body: Record<string, unknown>) => {
+    streamedIds.push(String(body.id));
+    emit(store, { sessionId: SESSION_ID, ...body });
+  };
+
+  store.markEmptySession(SESSION_ID);
+  store.beginOptimisticTurn(SESSION_ID, msg(1, { id: 'local_prompt', role: 'user', content: 'run the long job' }));
+  frame({ kind: 'tool_use', id: 'probe_use', toolId: 'toolu_probe', toolName: 'Bash', toolInput: { command: 'ls' } });
+  frame({ kind: 'tool_result', id: 'probe_result', toolId: 'toolu_probe', content: 'README.md' });
+  frame({ kind: 'tool_use', id: 'bg_use', toolId: 'toolu_bg', toolName: 'Bash', toolInput: { command: 'npm test', run_in_background: true } });
+  frame({ kind: 'task_status', id: 'bg_started', taskId: 'task_bg', toolUseId: 'toolu_bg', event: 'started', taskType: 'local_bash' });
+  frame({ kind: 'tool_use', id: 'wf_use', toolId: 'toolu_wf', toolName: 'Workflow', toolInput: { script: '' } });
+  frame({ kind: 'task_status', id: 'wf_started', taskId: 'task_wf', toolUseId: 'toolu_wf', event: 'started', workflowName: 'review' });
+  for (let step = 0; step < 1000; step += 1) {
+    frame({ kind: 'task_status', id: `wf_progress_${step}`, taskId: 'task_wf', toolUseId: 'toolu_wf', event: 'progress', summary: `step ${step}` });
+    frame({ kind: 'tool_use', id: `agent_use_${step}`, toolId: `toolu_agent_${step}`, toolName: 'Read', toolInput: {}, parentToolUseId: 'toolu_wf' });
+    frame({ kind: 'tool_result', id: `agent_result_${step}`, toolId: `toolu_agent_${step}`, content: 'x', parentToolUseId: 'toolu_wf' });
+  }
+  frame({ kind: 'text', id: 'late_text', role: 'assistant', content: 'done' });
+  await store.fetchFromServer(SESSION_ID, TAIL_PAGE);
+
+  const ids = store.getMessages(SESSION_ID).map((row) => row.id);
+  const turnRows = ['local_prompt', 'probe_use', 'probe_result', 'bg_use', 'wf_use', 'late_text'];
+  assert.deepEqual(ids.filter((id) => turnRows.includes(id)), turnRows, 'every row of the turn itself must stay, in order');
+  assert.ok(!ids.includes('srv_mid_turn'), 'the persisted copy stays hidden behind the overlay');
+  assert.ok(ids.length < 1000, `nested rows must stay bounded, got ${ids.length}`);
+  assert.ok(!ids.includes('agent_use_0') && ids.includes('agent_use_999'), 'agent steps are shed oldest first');
+  assert.ok(!ids.includes('wf_progress_0') && ids.includes('wf_progress_999'), 'a superseded progress event is shed');
+  for (const id of ['bg_started', 'wf_started']) {
+    assert.ok(ids.includes(id), `${id} is its task's only event of its kind, which its card reads`);
+  }
+  for (const id of streamedIds.slice(-500)) {
+    assert.ok(ids.includes(id), `${id} is among the newest 500 streamed rows and must survive`);
+  }
+  assert.ok(ids.includes('agent_result_833'), 'row 500 from the end of the streamed turn must stay; only 499 follow it');
+});

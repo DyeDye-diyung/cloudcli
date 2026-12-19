@@ -22,7 +22,7 @@
  * @module antigravity-acp-translator
  */
 
-import type { AcpNotification, NormalizedMessage } from '@/shared/types.js';
+import type { AcpNotification, NormalizedMessage, ProviderCumulativeTokenUsage } from '@/shared/types.js';
 import { createNormalizedMessage, generateMessageId, readObjectRecord, readOptionalString } from '@/shared/utils.js';
 
 import {
@@ -120,7 +120,7 @@ export class AntigravityAcpTranslator {
    * runtime when a turn ends. `usage_update` frames carry no input/output
    * split, so without it they would zero the halves the panel just showed.
    */
-  private lastCumulative: { used: number; inputTokens: number; outputTokens: number } | null = null;
+  private lastCumulative: ProviderCumulativeTokenUsage | null = null;
 
   /** Pins the session id the translator stamps onto rows. */
   setSessionId(sessionId: string | null): void {
@@ -128,7 +128,7 @@ export class AntigravityAcpTranslator {
   }
 
   /** Records the latest turn-end bill for reuse by mid-turn `usage_update` frames. */
-  setLastCumulative(cumulative: { used: number; inputTokens: number; outputTokens: number }): void {
+  setLastCumulative(cumulative: ProviderCumulativeTokenUsage): void {
     if (cumulative.used <= 0 && cumulative.inputTokens <= 0 && cumulative.outputTokens <= 0) return;
     this.lastCumulative = { ...cumulative };
   }
@@ -290,6 +290,26 @@ export class AntigravityAcpTranslator {
         sessionId: this.getSessionId(),
         provider: PROVIDER,
       }));
+      // agy does not always follow the in_progress -> pending two-frame
+      // dance: a multi-question ask arrives as a single `tool_call` frame
+      // already in `pending` (and the `tool_call_update` never comes). Raise
+      // the card from the call frame itself whenever the ask is not terminal.
+      if (
+        toolName === QUESTION_TOOL_NAME
+        && status !== 'completed'
+        && status !== 'failed'
+        && status !== 'cancelled'
+      ) {
+        return {
+          messages,
+          toolPending: {
+            toolCallId,
+            toolName,
+            cardToolName: card.toolName,
+            cardInput: card.toolInput,
+          },
+        };
+      }
       return { messages };
     }
 
@@ -339,11 +359,16 @@ export class AntigravityAcpTranslator {
 
     if (status === 'completed' || status === 'failed') {
       const isError = status === 'failed';
+      // The failure reason rides the same content blocks as success output;
+      // flattening only the success path dropped it, leaving error rows blank.
+      const resultContent = isError
+        ? (readOptionalString(update.content) ?? describeToolContent(update.content))
+        : describeToolContent(update.content);
       messages.push(createNormalizedMessage({
         id: `${rowId}_result`,
         kind: 'tool_result',
         toolId: toolCallId,
-        content: isError ? (readOptionalString(update.content) ?? '') : describeToolContent(update.content),
+        content: resultContent,
         isError,
         sessionId: this.getSessionId(),
         provider: PROVIDER,

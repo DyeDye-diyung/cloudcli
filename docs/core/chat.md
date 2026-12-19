@@ -13,7 +13,7 @@
 | 步骤 | 位置 |
 | --- | --- |
 | 会话先创建（REST） | `POST /api/providers/sessions` → `sessionsService.createAppSession` → `sessionsDb`；app session id 是服务端生成的 `randomUUID`，URL/帧/store 全用它 |
-| `chat.send` 入口 | `server/modules/websocket/services/chat-websocket.service.ts` 的 `handleChatSend`：`resolveSendTarget`（会话行以 DB 为准，不信任客户端）→ `dispatchRun`（附件过滤只放行 `~/.cloudcli/assets` 直接子文件、记录 model/effort） |
+| `chat.send` 入口 | `server/modules/websocket/services/chat-websocket.service.ts` 的 `handleChatSend`：`resolveSendTarget`（会话行以 DB 为准，不信任客户端）→ `dispatchRun`（附件过滤只放行 `~/.cloudcli/assets` 直接子文件、记录 model/effort；`beforeRun` 准入前先做缺目录诊断 `describeMissingWorkingDirectory`——仅 ENOENT/ENOTDIR，报「文件夹不存在于本机」并发 `notifyRunFailed`，排程轮同路径受益） |
 | 运行登记 | `chat-run-registry.service.ts`：`startRun` / `replayEvents` / `completeRunIfCurrent`；**run 属于服务端不属于 socket**——断线存活、多端同看、无观察者也能跑；每个 run 有稳定 `runId`，Agent API 的 `GET /api/agent/runs/:runId/events?after=seq` 用会话 `seq` 水位续读；完成后事件缓冲保留约 5 分钟供补发，过期后只有持久化历史/结果可用 |
 | 定时任务入口 | `scheduled-jobs` 模块的调度器到点调 `runDetachedChatTurn`（与一次性定时消息同一条无附着通道）：`reuse` 任务跑在绑定会话、`new` 任务先 `createAppSession` 再跑；`reuse` 设了 `rotateAfterDays` 时，绑定会话满龄（按会话 `created_at`）的那次先新建会话、改绑任务、归档旧会话再跑；新会话沿用旧会话的 `model`/`effort`，否则会静默回落到引擎当前的默认模型；`new` 任务（以及没有模型选择的复用会话）在起跑前按“任务最近一次运行的会话 → 同项目同 provider 的最近会话 → provider 目录默认”解析并写入 `model`/`effort`，`options.model` 可显式覆盖，目录默认解析失败只记 warn 不拦截起跑（该次按引擎默认模型跑）——侧边栏只留一个活会话，历史载入成本不随时间无限增长（压缩不缩短 transcript），在跑中的会话不轮换；会话忙时记 `skipped`，**永不打断**在跑回合（一次性消息的 interrupt 语义只属于用户手选的时刻）。任务分 cron 循环与 `runAt` 仅一次两种：仅一次的认领事务里直接置 `enabled=0`，跑完读作已完成，composer 卡片随该会话 run 结束时的重新拉取而消失。agent 侧同一能力经受管 MCP `cloudcli-scheduled-tasks` 暴露（`cron` / `runAt` 二选一），默认绑定调用它的会话；整个功能由 Settings 的全局开关驱动，关闭后任务不触发、Tab 与 composer 任务入口隐藏 |
 | 统一分发 | `server/modules/providers/services/provider-runtime.service.ts` → `IProviderRuntime.run(command, options, writer, context)` |
@@ -92,8 +92,8 @@ flowchart TD
 
 ### 模型选择与分组呈现（ComposerModelMenu）
 
-- 输入框底部的模型菜单按 `ProviderModelOption` 呈现；当选项带有 `group` 字段时，前端以 `ComposerMenuHeading` 划分展示区块（如个人套餐与体验套餐分组），消除同名模型混淆。
-- 选项标识与展示解耦：底层 `value` 允许包含 Provider 前缀（例如 `account:bigmodel-start-plan/GLM-5.3-Flash`）以保障后端唯一路由；触发器与折叠标题通过友好前缀截断与 `label` 解析，保证用户可见区域始终展示人类可读的友好名称，绝不泄露底层内部原始 ID。
+- 输入框底部的模型菜单按 `ProviderModelOption` 呈现；当选项带有 `group` 字段时，前端以 `ComposerMenuHeading` 划分展示区块（如个人套餐与自定义 provider 分组），消除同名模型混淆。
+- 选项标识与展示解耦：底层 `value` 允许包含 Provider 前缀（例如 `account:bigmodel-individual-coding-plan/GLM-5.3-Flash`）以保障后端唯一路由；触发器与折叠标题通过友好前缀截断与 `label` 解析，保证用户可见区域始终展示人类可读的友好名称，绝不泄露底层内部原始 ID。
 
 ### 子 agent 卡片只认 `Agent`
 
@@ -209,7 +209,7 @@ flowchart LR
 - **`src/modules/chat/utils/sessionTimelineStore.ts`**（`SessionTimelineStore`）：不 import React。每会话一个三区互斥 slot（Zone 1 `serverMessages` / Zone 2 `liveOverlay` / Zone 3 `ephemeralNotices` + 分页元数据 + 流式分段缓冲 + 重连 resume seq）。`applyServerEvent` 是时间线状态的唯一入口：内部路由表 `SERVER_EVENT_ROUTES` 一行定义一个 kind 的 flush 门/动作，并产出副作用指令；交互发送走 `beginOptimisticTurn`，本地提示与错误走 `appendEphemeralNotice`。
 - **`src/modules/chat/hooks/useSessionStore.ts`**：React 适配器，每次应用挂载建一个 store，`notify` 触发重渲染——**非 React → React 的唯一提交边界**。
 - **渲染层对引擎无感**：`MessageComponent` 等共用渲染组件**不得**按引擎名分支。引擎的私有包装在各自适配器归一化掉（例如 Codex 的 `<proposed_plan>` 由适配器拆成与 Claude 一致的 `ExitPlanMode` 计划卡，实时/会话读取/持久化三条路都做），详见 [providers.md](./providers.md)。
-- **工具卡片**：`ToolRenderer` 通过工具名查询显示配置，实时与历史工具行共用同一入口。Antigravity 的 `update_steps` 在显示配置里把步骤标题和状态转换为 Checklist 清单项，兼容数组和 JSON 数组字符串。参数无法解析时保留原始输入和结果。
+- **工具卡片**：`ToolRenderer` 通过工具名查询显示配置，实时与历史工具行共用同一入口。Antigravity 的 `update_steps` 在显示配置里把步骤标题和状态转换为 Checklist 清单项，兼容数组和 JSON 数组字符串，并支持 `pending`/`in_progress`/`done`/`completed`/`failed`/`skipped` 状态。参数无法解析时保留原始输入和结果。
 - **渲染层**：空态/加载态由 ChatInterface 直接渲染（无消息时 Pane 不挂载）；`ChatMessagesPane` 只承载 transcript——它把状态层给的 `transcriptItems` 交给 virtua 虚拟化渲染，自己不再决定显示哪些行。`ChatMessage` 是纯视图模型：`type` 为 `user|assistant|error` 三值联合，assistant 子形态靠 `isToolUse`/`isThinking` 等 is* 旗标区分，由 convertRow 每次从 NormalizedMessage 重建，不落盘（JSON 导出是唯一序列化面）。
 
 ### 两条硬不变量（store 与渲染器的契约，方法实现必须保持）
@@ -223,8 +223,9 @@ flowchart LR
 
 - **Zone 1 `serverMessages`**：来自 REST 的持久化权威历史，支撑分页前插与尾部桥接刷新。
 - **Zone 2 `liveOverlay`**：仅承载**当前在途或待结算这一轮**（或一次后台自发汇报段）的实时行；`phase` 区分 `'running'` 与 `'settling'`，`ownership` 区分两种模式：
-  - **`'full_turn'`（常态）**：发送页、编辑重发页、以及 `chat_subscribed` 携带完整回放（`replayCompleteForCurrentRun: true`）且具备 `activeRunBaseRowId` 的旁观页，独占 `baseServerRowId` 之后的整个当前回合。`computeMerged` 仅取 `serverMessages[0..cutIdx]`（若 `serverMessages[cutIdx + 1]` 已落盘为本轮首条 `user` 行，则无缝延展前缀接管该用户行以立刻获得真 ID、附件 URL 与 `transcriptAnchorId`，并跳过叠加层对应的 `local_*` 或 Codex 回显用户行）拼接 `liveOverlay.rows`——`prefixEnd` 之后的同回合半截持久化步骤在运行中绝不混入视图，数学上消除切标签、后台挂起、中途刷新导致的双份并排；当刷新仅变更被遮蔽的同回合服务端行时，`merged` 复用原数组引用避免无效重渲染。当长回合把 `baseServerRowId` 挤出最新分页窗口（`hasMore === true` 且开启时已有历史）时，整页视作本轮之后；若锚点未知（`undefined`）或已被外部重写，降级走 `'tail_append'`。
+  - **`'full_turn'`（常态）**：发送页、编辑重发页、以及 `chat_subscribed` 携带完整回放（`replayCompleteForCurrentRun: true`）且具备 `activeRunBaseRowId` 的旁观页，独占 `baseServerRowId` 之后的整个当前回合。`computeMerged` 仅取 `serverMessages[0..cutIdx]`（若 `serverMessages[cutIdx + 1]` 已落盘为本轮首条 `user` 行，则无缝延展前缀接管该用户行以立刻获得真 ID、附件 URL 与 `transcriptAnchorId`，并跳过叠加层对应的 `local_*` 或 Codex 回显用户行）拼接 `liveOverlay.rows`——`prefixEnd` 之后的同回合半截持久化步骤在运行中绝不混入视图，数学上消除切标签、后台挂起、中途刷新导致的双份并排；当刷新仅变更被遮蔽的同回合服务端行时，`merged` 复用原数组引用避免无效重渲染。当长回合把 `baseServerRowId` 挤出最新分页窗口（`hasMore === true` 且开启时已有历史）时，整页视作本轮之后——锚点来自 `chat_subscribed` 时即视为"开启时已有历史"，因为刷新页的补发常先于历史页到达，按当时还空着的 slot 判断会在历史页落地后退回 `tail_append`，把补发的整轮再画一遍；若锚点未知（`undefined`）或已被外部重写，降级走 `'tail_append'`。
   - **`'tail_append'`（降级路径）**：仅用于 `stale` 断线缺口恢复（`closeTransportStream` 会自动把既有 `full_turn` 降级）、无 `turnBaseRowId` 的 detached run 旁观页（定时任务/排队消息/Agent API）、或后台自发汇报段。以 `serverMessages` 为基线，按精确 `id`、`toolId`、最新回合内工具指纹、`providerRowKey`、已结算 `tool_result`、`thinking` 内容与无 key 开放流末行精确相等过滤增量，回合结束后同样走统一原子切权整体清零。
+  - **容量只限可裁的嵌套行**：叠加层只对挂在本回合某个调用下的可裁行计容量——子代理步骤（带 `parentToolUseId`）与 `task_status` 事件；每个任务每类事件的最新一条始终保留且不计入 500 上限，卡片靠它读状态，所以受保护事件很多时保留的嵌套行总数（500 条可裁嵌套行 + 全部受保护事件）可以超过 500。可裁嵌套行超过 `MAX_LIVE_NESTED_ROWS`（500）时从最旧开始丢弃，因此每条被丢的行后面至少有 500 条更新的嵌套行，旧的整体 500 行上限同样会丢掉它。本回合自己的行切权前一律保留：`full_turn` 下只有叠加层画它们，按条数裁头会把长回合的开头整段切掉（跑 workflow 的回合，子代理步骤与进度事件成千上万）。
 - **Zone 3 `ephemeralNotices`**：所有永不落盘的本地消息（`protocol_error_*`、`__replay_recovery_error_*`、`/memory`、`/clear` 等本地命令提示、composer 校验失败错误、以及失败/中止回合在磁盘无记录时迁出的终态 `error` 卡），不创建 `liveOverlay`、不参与历史对账。
 - **原子切权与落盘延迟保护**：
   - 每次 `complete`（含 `aborted: true`）将 `liveOverlay.phase` 置为 `'settling'` 并触发当前查看会话的历史刷新（非活跃会话留在 `'settling'`，切回激活时由 `needsSettle` 无视 30s `isStale` 立即刷新）；后台任务从 `pending: true → false` 时同样触发刷新。
@@ -300,7 +301,7 @@ MCP 客户端连接断开不关闭会话。运行记录与查询游标由 execut
 
 ## 聊天图片加载
 
-聊天附件和本地 Markdown 图片通过共享的 `useSignedMedia` 申请短期签名 URL，由浏览器直接读取图片字节。引用解析保留所属项目；聊天绝对路径允许外部白名单读取被拒后回退到项目边界；旧附件允许全局资产缺失后回退到原项目文件。回退在后端完成，签名绑定实际解析结果。
+聊天附件和本地图片的下载传递原始文件来源给工作区下载面板，保留项目与候选回退信息。预览时，聊天附件和本地 Markdown 图片通过共享的 `useSignedMedia` 申请短期签名 URL，由浏览器直接读取图片字节。引用解析保留所属项目；聊天绝对路径允许外部白名单读取被拒后回退到项目边界；旧附件允许全局资产缺失后回退到原项目文件。回退在后端完成，签名绑定实际解析结果。
 
 图片接近视口才申请签名，相邻申请合并，同图复用有效票据，已有有效票据时挂载首帧直接出图；Markdown 图片在内存里记住原始尺寸，行被虚拟列表卸载再挂载时先占住原来的高度，机制见 [frontend.md](./frontend.md#图片直连与缓存)；同秒续签也产生不同地址。图片解码或传输失败最多自动续签一次，仍失败则显示错误并允许手动重试。放大和保存图片会按需续签。签名 URL 不进入消息持久化；上传前本地预览和导出嵌入图片保留原有数据形式。
 

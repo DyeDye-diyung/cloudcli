@@ -9,6 +9,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import type { ProviderCumulativeTokenUsage } from '@/shared/types.js';
+
 import { AntigravityAcpTranslator } from '../list/antigravity/antigravity-acp-translator.js';
 
 const update = (payload: Record<string, unknown>) => ({
@@ -96,6 +98,17 @@ test('tool_call_update completed flattens text and diff content blocks', () => {
   assert.equal(failed.messages[0].kind, 'tool_result');
   assert.equal(failed.messages[0].isError, true);
 
+  const failedWithDetail = translator.translate(update({
+    sessionUpdate: 'tool_call_update',
+    toolCallId: 'call_3b',
+    name: 'read_file',
+    status: 'failed',
+    content: [{ type: 'content', content: { type: 'text', text: 'File not found: /repo/downloadHost.test.tsx' } }],
+  }));
+  assert.equal(failedWithDetail.messages[0].kind, 'tool_result');
+  assert.equal(failedWithDetail.messages[0].isError, true);
+  assert.match(String(failedWithDetail.messages[0].content), /File not found/);
+
   const diff = translator.translate(update({
     sessionUpdate: 'tool_call_update',
     toolCallId: 'call_4',
@@ -129,6 +142,43 @@ test('ask_question renders as the shared AskUserQuestion card', () => {
   const questions = (ask.messages[0].toolInput as { questions: Array<{ question: string; options: Array<{ label: string }> }> }).questions;
   assert.equal(questions[0].options[0].label, '(Recommended) PostgreSQL');
   assert.equal('multiSelect' in questions[0], false, 'single-select carries no flag');
+});
+
+test('a single pending ask_question tool_call frame signals the runtime', () => {
+  // agy 1.6.0 can coalesce a multi-question ask into one `tool_call` frame
+  // already in `pending`; no `tool_call_update` follows.
+  const translator = new AntigravityAcpTranslator();
+  translator.setSessionId('conv-1');
+  const ask = translator.translate(update({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'call_ask',
+    name: 'ask_question',
+    status: 'pending',
+    args: {
+      questions: [{ question: 'q?', options: ['a', 'b'], is_multi_select: false }],
+    },
+  }));
+  assert.equal(ask.messages.length, 1);
+  assert.equal(ask.messages[0].toolName, 'AskUserQuestion');
+  assert.equal(ask.toolPending?.toolCallId, 'call_ask');
+  assert.equal(ask.toolPending?.toolName, 'ask_question');
+  assert.equal(ask.toolPending?.cardToolName, 'AskUserQuestion');
+  const pendingQuestions = (ask.toolPending?.cardInput as { questions?: Array<{ question: string }> })?.questions;
+  assert.equal(pendingQuestions?.[0]?.question, 'q?');
+});
+
+test('a replayed finished ask_question call does not raise a pending card', () => {
+  const translator = new AntigravityAcpTranslator();
+  translator.setSessionId('conv-1');
+  const ask = translator.translate(update({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'call_old',
+    name: 'ask_question',
+    status: 'completed',
+    args: { questions: [{ question: 'old?', options: ['a'], is_multi_select: false }] },
+  }));
+  assert.equal(ask.messages.length, 1);
+  assert.equal(ask.toolPending, undefined);
 });
 
 test('a pending update signals the runtime and emits its row if missing', () => {
@@ -228,7 +278,7 @@ test('usage_update carries the settled bill once the runtime feeds one back', ()
   const usage = translator.translate(update({ sessionUpdate: 'usage_update', used: 189_493, size: 512_000 }));
   const budget = usage.messages[0].tokenBudget as {
     used: number;
-    cumulative: { used: number; inputTokens: number; outputTokens: number };
+    cumulative: ProviderCumulativeTokenUsage;
   };
   // The frame's context reading stays this update's occupancy; only the
   // cumulative block re-reports the bill instead of zeroing the halves.
@@ -243,7 +293,7 @@ test('a zero bill is ignored so the first turn still reports the raw occupancy',
 
   const usage = translator.translate(update({ sessionUpdate: 'usage_update', used: 16_061 }));
   const budget = usage.messages[0].tokenBudget as {
-    cumulative: { used: number; inputTokens: number; outputTokens: number };
+    cumulative: ProviderCumulativeTokenUsage;
   };
   assert.deepEqual(budget.cumulative, { used: 16_061, inputTokens: 0, outputTokens: 0 });
 });

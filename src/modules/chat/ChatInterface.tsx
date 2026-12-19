@@ -7,12 +7,14 @@ import PermissionContext from '@/modules/chat/context/PermissionContext';
 import type { ChatInterfaceProps, PermissionMode } from '@/shared/types';
 import { readDraftText, writeDraftText } from '@/shared/chatDrafts';
 import { appendQuoteToDraft, buildQuoteBlock, setPendingQuoteJump } from '@/modules/chat/utils/quoteReply';
+import { shouldClearComposerAfterSchedule } from '@/modules/chat/utils/composerScheduleClear';
 import { useChatProviderState } from '@/modules/chat/hooks/useChatProviderState';
 import { useChatSessionState } from '@/modules/chat/hooks/useChatSessionState';
 import { useEscapeToAbortSession } from '@/modules/chat/hooks/useEscapeToAbortSession';
 import { useChatRealtimeHandlers } from '@/modules/chat/hooks/useChatRealtimeHandlers';
 import { useChatComposerState } from '@/modules/chat/hooks/useChatComposerState';
 import { useSessionStore } from '@/modules/chat/hooks/useSessionStore';
+import { useChatFontFamily } from '@/modules/chat/hooks/useChatFontFamily';
 import { getProviderDisplayName } from '@/shared/providerDisplay';
 import { useProviderAuthStatus } from '@/modules/provider-auth';
 
@@ -58,6 +60,9 @@ function ChatInterface({
   useEffect(() => {
     void refreshProviderAuthStatuses();
   }, [refreshProviderAuthStatuses]);
+
+  // Reflects the chosen message font as `--chat-font-family` on <html>.
+  useChatFontFamily();
 
   const sessionStore = useSessionStore();
   // When each session's `chat.subscribe` was last sent; idle acks older than
@@ -589,7 +594,15 @@ function ChatInterface({
     // Only the text that was scheduled, still in the scope it was scheduled
     // from, leaves the composer: newer typing and a chat that changed during
     // the round trip are neither ours to clear nor in the scope we captured.
-    if (scheduled && composerScopeRef.current === scopeAtSubmit && inputValueRef.current === content) {
+    if (
+      scheduled
+      && shouldClearComposerAfterSchedule({
+        scopeAtSubmit,
+        scopeNow: composerScopeRef.current,
+        composerText: inputValueRef.current,
+        scheduledText: content,
+      })
+    ) {
       setInput('');
     }
   }, [currentProviderEffort, currentProviderModel, input, permissionMode, routeSessionId, scheduleMessage, scheduledSessionId, setInput]);
@@ -620,7 +633,14 @@ function ChatInterface({
       });
       // Same captured-scope-and-text rule as handleScheduleMessage: a newer
       // edit or a chat switch during the request keeps the composer as it is.
-      if (composerScopeRef.current === scopeAtSubmit && inputValueRef.current === content) {
+      if (
+        shouldClearComposerAfterSchedule({
+          scopeAtSubmit,
+          scopeNow: composerScopeRef.current,
+          composerText: inputValueRef.current,
+          scheduledText: content,
+        })
+      ) {
         setInput('');
       }
     } catch (error) {
