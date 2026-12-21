@@ -20,7 +20,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 import Database from 'better-sqlite3';
 
-import { getConnection, hasConnection } from '@/modules/database/index.js';
+import { executionsDb, getConnection, hasConnection } from '@/modules/database/index.js';
 import type { AnyRecord } from '@/shared/types.js';
 import { parseAntigravityWorkspacePath, sanitizeLeafDirectoryName } from '@/shared/utils.js';
 
@@ -106,6 +106,21 @@ function mapProvenanceRow(row: ProvenanceRow | undefined): AntigravityTurnProven
 }
 
 /**
+ * Returns true when `sessionId` is bound to an orchestrated Worker task in
+ * `execution_tasks`. Worker sessions are excluded from main-session quota
+ * auto-resume (`recentTerminal`, `active-model` provenance, terminal quota
+ * metadata, and `strictAntigravityResume`).
+ */
+export function isAntigravityOrchestratedWorker(sessionId: string | null | undefined): boolean {
+  if (!sessionId || typeof sessionId !== 'string' || !hasConnection()) return false;
+  try {
+    return Boolean(executionsDb.getTaskByWorkerSessionId(sessionId));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Reads recent recorded turn-provenance rows for an app session, newest step first.
  * Consumed by `provider.routes.ts` (`GET /:provider/sessions/:sessionId/active-model`).
  */
@@ -113,7 +128,9 @@ export function readAntigravityRecentTurnProvenance(
   sessionId: string | null | undefined,
   limit = 8,
 ): AntigravityTurnProvenance[] {
-  if (!sessionId || typeof sessionId !== 'string' || !hasConnection()) return [];
+  if (!sessionId || typeof sessionId !== 'string' || !hasConnection() || isAntigravityOrchestratedWorker(sessionId)) {
+    return [];
+  }
   try {
     const db = getConnection();
     ensureAntigravityTurnProvenanceTable(db);
@@ -254,6 +271,9 @@ export function verifyAntigravityStrictProvenance(
   strict: StrictAntigravityResumeTarget,
   permissionMode: string,
 ): boolean {
+  if (isAntigravityOrchestratedWorker(sessionId)) {
+    return false;
+  }
   const row = readAntigravityTurnProvenance(sessionId);
   if (permissionMode === 'bypassPermissions') {
     return Boolean(

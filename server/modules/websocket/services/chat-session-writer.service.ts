@@ -76,6 +76,8 @@ type ChatSessionWriterOptions = {
    * what the run actually said.
    */
   appSessionId?: string | null;
+  /** Suppresses routine run completion push notifications (used by orchestrated workers). */
+  suppressNotifications?: boolean;
   /**
    * Raises the push notification for an approval card. Defaults to the
    * notification service; tests inject their own.
@@ -266,6 +268,7 @@ export class ChatSessionWriter {
   }
 
   private trackAntigravityCompletion(event: NormalizedMessage): void {
+    if (this.options.suppressNotifications) return;
     if (event.parentToolUseId || event.isCompactSummary) return;
     if (event.kind === 'tool_use' || event.kind === 'permission_request' || event.kind === 'error') {
       this.agyReplyTail = '';

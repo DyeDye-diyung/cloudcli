@@ -8,6 +8,7 @@ import { isValidReplaySeq, isValidStreamEpoch } from '../../../../shared/protoco
 
 import { sessionsDb } from '@/modules/database/index.js';
 import {
+  isAntigravityOrchestratedWorker,
   MAX_CONCURRENT_SIDE_QUESTIONS_PER_SESSION,
   parseStrictAntigravityResumeTarget,
   providerCapabilitiesService,
@@ -124,7 +125,30 @@ type ChatWebSocketDependencies = {
   runtime: ProviderRuntimeGateway;
 };
 
+export type ExecutionSessionLease = {
+  cwd?: string;
+  permissionMode?: string;
+  settle(result: { stopped: boolean; success: boolean; aborted?: boolean; error?: string }): Promise<void>;
+};
+
+let executionSessionHook: ((sessionId: string, prompt: string) => Promise<ExecutionSessionLease | null>) | null = null;
+
+/**
+ * Injected by the server composition root (`server/index.ts`) so manual
+ * interactive sends inside worker sessions are governed by the execution kernel
+ * without introducing a reverse import from websocket to execution.
+ */
+export function setExecutionSessionHook(
+  hook: ((sessionId: string, prompt: string) => Promise<ExecutionSessionLease | null>) | null,
+): void {
+  executionSessionHook = hook;
+}
+
 const CLIENT_RESERVED_RUNTIME_OPTIONS = new Set([
+  'cwd',
+  'projectPath',
+  'residentBetweenTurns',
+  'suppressNotifications',
   'toolOutput',
   'onInputAccepted',
   'onBeforeInputAccepted',
@@ -546,6 +570,7 @@ async function handleChatSend(
   const requestedPermissionMode = typeof options.permissionMode === 'string' ? options.permissionMode : '';
   if (
     !strict
+    || isAntigravityOrchestratedWorker(sessionId)
     || !/^[0-9a-f]{32}$/.test(strict.requestId)
     || !UUID_PATTERN.test(strict.nativeId)
     || strict.nativeId !== session.provider_session_id
@@ -737,9 +762,23 @@ async function dispatchRun(
   if (typeof clientOptions.effort === 'string' && clientOptions.effort.trim()) {
     providerModelsService.setSessionEffort(provider, sessionId, clientOptions.effort);
   }
+  // The composer sends the mode it shows. A worker session restored from the
+  // server row has no client-side state (localStorage never saw it), so the
+  // stored mode fills in — except on Antigravity under CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX=1,
+  // where bypassPermissions requires explicit interactive opt-in (or verified strict resume)
+  // and must never be silently inherited by detached/omitted-option turns.
   const rawPermissionMode = typeof clientOptions.permissionMode === 'string' && clientOptions.permissionMode.trim()
     ? clientOptions.permissionMode.trim()
     : null;
+  const storedPermissionMode = typeof session.permission_mode === 'string' && session.permission_mode.trim()
+    ? session.permission_mode.trim()
+    : undefined;
+  const antigravitySandboxRequired = provider === 'antigravity'
+    && process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1';
+  const permissionMode = rawPermissionMode
+    ?? (antigravitySandboxRequired && storedPermissionMode === 'bypassPermissions'
+      ? undefined
+      : storedPermissionMode);
   if (rawPermissionMode) {
     sessionsDb.setSessionPermissionMode(sessionId, rawPermissionMode);
   }
@@ -776,12 +815,19 @@ async function dispatchRun(
     attachments: uniqueAttachments,
     images: uniqueAttachments.filter(isImageAttachmentDescriptor),
     files: uniqueAttachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
+    ...(permissionMode ? { permissionMode } : {}),
     sessionId,
-    cwd: clientOptions.cwd ?? session.project_path ?? undefined,
-    projectPath: session.project_path ?? clientOptions.projectPath,
+    // Always derive working directory from the server-owned session row so
+    // clients cannot escape or override a worktree-bound session's cwd.
+    cwd: session.worktree_path ?? session.project_path ?? undefined,
+    projectPath: session.project_path ?? undefined,
     // The conversation's later turns come through here too, so a runtime may
-    // keep its engine process alive for them (Claude's idle residency).
-    residentBetweenTurns: true,
+    // keep its engine process alive for them unless an internal caller opts out
+    // (e.g. orchestrated worker runs).
+    residentBetweenTurns: typeof extraRuntimeOptions.residentBetweenTurns === 'boolean'
+      ? extraRuntimeOptions.residentBetweenTurns
+      : true,
+    ...(extraRuntimeOptions.suppressNotifications === true ? { suppressNotifications: true } : {}),
   };
 
   const onInputAccepted = extraRuntimeOptions.onInputAccepted;
@@ -798,20 +844,42 @@ async function dispatchRun(
   let runtimeOutcome: unknown;
   let taskRunToken: string | null = null;
   let revokeTaskCapability: ((token: string) => boolean) | null = null;
+  let executionLease: ExecutionSessionLease | null = null;
   try {
     // `cwd || projectPath` is the directory Codex, Cursor and OpenCode pick.
     const missingDirectoryError = describeMissingWorkingDirectory(runtimeOptions.cwd || runtimeOptions.projectPath);
     if (missingDirectoryError) {
       console.warn('[Chat] Working directory is missing; not starting the provider', { sessionId, provider });
       emitRuntimeFailureFallback(run, { provider, sessionId, message: missingDirectoryError });
-      notifyRunFailed({
-        userId,
-        provider,
-        sessionId,
-        sessionName: readSessionSummary(data.options) ?? session.custom_name,
-        error: missingDirectoryError,
-      });
+      if (runtimeOptions.suppressNotifications !== true) {
+        notifyRunFailed({
+          userId,
+          provider,
+          sessionId,
+          sessionName: readSessionSummary(data.options) ?? session.custom_name,
+          error: missingDirectoryError,
+        });
+      }
       return { started: true, error: missingDirectoryError };
+    }
+
+    // Take over manual interactive turns inside worker sessions so merge/cleanup
+    // cannot race with an active manual correction.
+    if (ws !== null && executionSessionHook) {
+      executionLease = await executionSessionHook(sessionId, command);
+      if (executionLease?.cwd) runtimeOptions.cwd = executionLease.cwd;
+      if (executionLease?.permissionMode) {
+        const effectiveLeaseMode = antigravitySandboxRequired
+          && rawPermissionMode !== 'bypassPermissions'
+          && executionLease.permissionMode === 'bypassPermissions'
+          ? 'default'
+          : executionLease.permissionMode;
+        delete runtimeOptions.toolsSettings;
+        runtimeOptions.strictResume = true;
+        runtimeOptions.residentBetweenTurns = false;
+        runtimeOptions.permissionMode = effectiveLeaseMode;
+        runtimeOptions.skipPermissions = effectiveLeaseMode === 'bypassPermissions';
+      }
     }
 
     // Runs only now that the session is reserved, because an edit rewinds the
@@ -894,6 +962,24 @@ async function dispatchRun(
     // settles, and the session-keyed completeRun would kill that new run.
     chatRunRegistry.completeRunIfCurrent(run, deferred ? { exitCode: 0, reason: 'engine_completed' } : { exitCode: 1, reason: 'dispatch_failed' });
     sessionsDb.touchSession(sessionId);
+    if (executionLease) {
+      const leaseToSettle = executionLease;
+      executionLease = null;
+      const hasRemainingWork = dependencies.runtime.hasBackgroundWork(sessionId)
+        || (dependencies.runtime.hasSessionWork?.(sessionId) ?? false);
+      const result = readObjectRecord(runtimeOutcome);
+      const aborted = run.endReason === 'client_abort' || result?.terminalStatus === 'interrupted';
+      const succeeded = run.endReason === 'engine_completed' && result?.success !== false
+        && result?.terminalStatus !== 'failed' && result?.terminalStatus !== 'unknown';
+      void leaseToSettle.settle({
+        stopped: !hasRemainingWork && !failure && run.endReason !== 'dispatch_failed' && result?.terminalStatus !== 'unknown',
+        success: !failure && !aborted && succeeded,
+        aborted,
+        ...(failure ? { error: failure } : {}),
+      }).catch((caught: unknown) => {
+        console.error('[Chat] Failed to settle manual worker execution lease', { sessionId, caught });
+      });
+    }
   }
 
   if (!inputAccepted) {
@@ -1311,6 +1397,10 @@ export async function runDetachedChatTurn(
     onBeforeInputAccepted?: () => boolean;
     /** 支持输入确认时在 SDK 消费后调用，否则在登记运行后调用。 */
     onRunStarted?: () => void;
+    /** Defaults to true; orchestrated workers pass false to avoid occupying idle resident pools. */
+    residentBetweenTurns?: boolean;
+    /** Suppresses routine run stopped/failed notifications while never suppressing permission requests. */
+    suppressNotifications?: boolean;
     taskContinuation?: AnyRecord;
     onEngineTurnStarted?: (engineTurnId: string) => boolean;
     taskContinuationTarget?: {
@@ -1389,6 +1479,8 @@ export async function runDetachedChatTurn(
       ...(input.onEngineTurnStarted ? {
         taskContinuationLifecycle: { onEngineTurnStarted: input.onEngineTurnStarted },
       } : {}),
+      ...(typeof input.residentBetweenTurns === 'boolean' ? { residentBetweenTurns: input.residentBetweenTurns } : {}),
+      ...(input.suppressNotifications === true ? { suppressNotifications: true } : {}),
     },
     !waitForInputAcceptance && input.onRunStarted ? () => input.onRunStarted?.() : undefined,
   );

@@ -288,6 +288,12 @@ type ClaudeRunOptions = {
   skipHeldProcess?: boolean;
   /** The caller drives this session's later turns through this runtime (the chat gateway). */
   residentBetweenTurns?: boolean;
+  /** Canonical project path owning this session (may differ from worktree `cwd`). */
+  projectPath?: string;
+  /** Refuse to start a replacement native session when strict resume cannot bind to the prior one. */
+  strictResume?: boolean;
+  /** Suppress routine stopped/failed notifications while keeping permission requests active. */
+  suppressNotifications?: boolean;
   /** Internal: the idle-turn resend already ran once for this prompt. */
   idleResendAttempt?: boolean;
   /**
@@ -404,7 +410,7 @@ function bgWaitCeilingMs(): number {
 // configured one.
 const CLI_BG_WIND_DOWN_GRACE_MS = 10 * 60 * 1000;
 
-// Idle residency (docs/design/Claude会话常驻.md): a process whose turn ended
+// Idle residency (docs/archive/Claude会话常驻_2026-12-20.md): a process whose turn ended
 // with nothing outstanding stays alive for the session's next turn, which
 // then skips starting a CLI and resuming the whole transcript (measured on an
 // 18MB session: 13–26s to the first reply on a fresh process, 1.5–1.8s on the
@@ -772,6 +778,11 @@ function mapCliOptionsToSDK(options: ClaudeRunOptions = {}): ClaudeSdkOptions {
   // CLAUDE_CODE_ENTRYPOINT labels SDK sessions as this UI (upstream #1677);
   // a host value still wins, same as the Artifact default above.
   sdkOptions.env = { CLAUDE_CODE_ARTIFACT: '1', CLAUDE_CODE_ENTRYPOINT: 'claudecodeui', ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(CLI_BG_WIND_DOWN_GRACE_MS) };
+  // The managed execution bridge (user-scope MCP config) reads its caller's
+  // session id from the environment; stdio MCP servers inherit the CLI's env.
+  if (options.sessionId) {
+    sdkOptions.env.CLOUDCLI_EXECUTION_SESSION = options.sessionId;
+  }
 
   // Resolve the executable eagerly on Windows because the SDK uses raw child_process.spawn,
   // which does not reliably follow npm's shell wrappers like cross-spawn does.
@@ -1442,7 +1453,7 @@ async function prepareTurnInputs(
 
   const mcpServers = await loadMcpConfig(options.cwd);
   if (mcpServers) {
-    sdkOptions.mcpServers = mcpServers;
+    sdkOptions.mcpServers = { ...mcpServers };
   }
 
   // Every turn uses streaming input so stdin stays open past the turn's
@@ -1620,6 +1631,29 @@ async function runClaudeProcess(
   // the previous id to stay non-null (see the `replacesProviderSession`
   // capture below and `repointSessionToProviderSession`).
   const providerSessionId = context.resolveProviderSessionId(sessionId);
+  if (options.strictResume === true) {
+    if (!providerSessionId) {
+      throw new AppError(`Claude strict resume failed: no native session is bound to "${sessionId ?? 'unknown'}".`, {
+        code: 'PROVIDER_SESSION_LOST',
+        statusCode: 409,
+      });
+    }
+    const transcriptPath = sessionId ? context.resolveTranscriptPath?.(sessionId) : null;
+    if (transcriptPath) {
+      let exists = false;
+      try {
+        exists = statSync(transcriptPath).isFile();
+      } catch {
+        exists = false;
+      }
+      if (!exists) {
+        throw new AppError(`Claude strict resume failed: transcript file is missing for "${providerSessionId}".`, {
+          code: 'PROVIDER_SESSION_LOST',
+          statusCode: 409,
+        });
+      }
+    }
+  }
   // Provider-native id as the SDK reports it (starts as the resume id, or is
   // captured from the stream for brand-new sessions).
   let capturedSessionId: string | null = providerSessionId;
@@ -2671,13 +2705,15 @@ async function runClaudeProcess(
           abortedInstances.delete(queryInstance);
           turnCompleteSent = true;
           resolveTurns();
-          notifyRunStopped({
-            userId: ws?.userId || null,
-            provider: 'claude',
-            sessionId: sessionId || capturedSessionId || null,
-            sessionName: sessionSummary,
-            stopReason: 'aborted'
-          });
+          if (options.suppressNotifications !== true) {
+            notifyRunStopped({
+              userId: ws?.userId || null,
+              provider: 'claude',
+              sessionId: sessionId || capturedSessionId || null,
+              sessionName: sessionSummary,
+              stopReason: 'aborted'
+            });
+          }
         }
         backgroundReplyPending = false;
         const workLapsed = backgroundWork.endTurn(loopKey);
@@ -2688,16 +2724,21 @@ async function runClaudeProcess(
         // Runs the current turn's completion. Extracted so the steer grace
         // timer can end the run with exactly what this result would have done.
         const settleTurnResult = () => {
-          pendingIdleResend = shouldResendPromptForIdleTurn({
+          // An error result ends the turn as a failure even though the CLI
+          // exits cleanly: the error text already streamed as the reply, and
+          // only the exit code tells orchestration callers the turn produced
+          // no real work (an auth failure used to settle as a successful task).
+          const resultFailed = message.subtype !== 'success' || message.is_error === true;
+          pendingIdleResend = !resultFailed && shouldResendPromptForIdleTurn({
             hasPrompt: typeof command === 'string' && command.trim().length > 0,
             sawTaskNotification: turnSawTaskNotification,
             assistantText: turnAssistantText,
             toolUseCount: turnToolUseCount
           });
           turnCompleteSent = true;
-          ws.send(createCompleteMessage({ provider: 'claude', sessionId: capturedSessionId || sessionId || null, exitCode: 0 }));
+          ws.send(createCompleteMessage({ provider: 'claude', sessionId: capturedSessionId || sessionId || null, exitCode: resultFailed ? 1 : 0 }));
           resolveTurns();
-          if (!pendingIdleResend) {
+          if (!pendingIdleResend && options.suppressNotifications !== true) {
             notifyRunStopped({
               userId: ws?.userId || null,
               provider: 'claude',
@@ -2823,13 +2864,15 @@ async function runClaudeProcess(
       if (!wasAborted) {
         ws.send(createCompleteMessage({ provider: 'claude', sessionId: capturedSessionId || sessionId || null, exitCode: 0 }));
       }
-      notifyRunStopped({
-        userId: ws?.userId || null,
-        provider: 'claude',
-        sessionId: sessionId || capturedSessionId || null,
-        sessionName: sessionSummary,
-        stopReason: wasAborted ? 'aborted' : 'completed'
-      });
+      if (options.suppressNotifications !== true) {
+        notifyRunStopped({
+          userId: ws?.userId || null,
+          provider: 'claude',
+          sessionId: sessionId || capturedSessionId || null,
+          sessionName: sessionSummary,
+          stopReason: wasAborted ? 'aborted' : 'completed'
+        });
+      }
     }
     // Complete
 
@@ -2877,13 +2920,15 @@ async function runClaudeProcess(
     if (!turnCompleteSent) {
       ws.send(createCompleteMessage({ provider: 'claude', sessionId: capturedSessionId || sessionId || null, exitCode: 1 }));
     }
-    notifyRunFailed({
-      userId: ws?.userId || null,
-      provider: 'claude',
-      sessionId: sessionId || capturedSessionId || null,
-      sessionName: sessionSummary,
-      error
-    });
+    if (options.suppressNotifications !== true) {
+      notifyRunFailed({
+        userId: ws?.userId || null,
+        provider: 'claude',
+        sessionId: sessionId || capturedSessionId || null,
+        sessionName: sessionSummary,
+        error
+      });
+    }
   } finally {
     streamLoopEnded = true;
     // Always close stdin — otherwise an aborted or failed run leaves the CLI
@@ -3334,6 +3379,10 @@ async function askSideQuestion(
 }
 
 export const claudeRuntime = {
+  /** Supports strictResume, residentBetweenTurns=false, hasSessionWork, releaseSession, and permission bridging. */
+  supportsTaskExecution: true,
+  /** Separate CLI subprocess per session supports model-invisible per-session HTTP MCP injection. */
+  supportsCoordinator: true,
   supportsInputAcceptance: true,
   /**
    * Test seam: reads one entry out of the live session map without reaching

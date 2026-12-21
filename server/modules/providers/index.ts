@@ -68,6 +68,7 @@ export { closeAntigravityAcpSessions } from './list/antigravity/index.js';
 // Antigravity turn-provenance helpers: used by Websocket chat send validation
 // and Provider active-model / permission-mode routes for strict quota resume.
 export {
+  isAntigravityOrchestratedWorker,
   parseStrictAntigravityResumeTarget,
   readAntigravityRecentTurnProvenance,
   readAntigravityTurnProvenance,

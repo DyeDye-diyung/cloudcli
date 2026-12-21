@@ -1,6 +1,6 @@
 # 前端架构（Frontend）
 
-> 基准：2.11.0 / 2026-10-24（i18n 节 2026-10-29 核对，性能守则第 12 条 2026-11-08 核对，第 13 条 2026-11-09 核对）
+> 基准：2.35.0 / 2026-12-20
 > **核心文档**：改动 `src/shared/**` 或聊天渲染/性能相关代码时**必须同步更新本文**。
 > 普通 bug 修复不动架构的不需要更新（提交时走 `--no-verify`，见 `AGENTS.md`）。
 
@@ -51,7 +51,8 @@ composer 的定时卡片同样不走 Context，也不是实时状态：`useSched
 
 - **能力/目录的唯一来源是后端**：`useProviderCapabilities`（`GET /api/providers/capabilities`）+ `useChatProviderState`（`GET /api/providers/<p>/models` 拉统一模型目录，合成 `providerModelCatalog`）。
 - **回退镜像**：`src/shared/providerCatalogFallback.ts` 只用于首屏与请求失败兜底，由 parity 测试钉住与后端一致；**其 key 顺序是全应用引擎规范顺序**（一处改动不要在别处另排顺序）。
-- 本地选择持久化为 `<provider>-model` / `<provider>-effort`（`useChatProviderState` 直接读写 localStorage，设备本地，不经 preference store）。
+- 共享模型选择器由调用方传入当前选项和保存失败状态（`modelSaveFailed`）。菜单区分保存失败与模型目录加载失败，聊天会话的保存与回滚由 [聊天状态层](./chat.md#模型选择与分组呈现composermodelmenu) 处理。
+- 本地选择持久化为 `<provider>-model` / `<provider>-effort`（`useChatProviderState` 直接读写 localStorage，设备本地，不经 preference store）；共享选择器 `src/shared/ui/ComposerModelMenu.tsx` 完全按当前模型目录的 `effortOptions` 动态投影推理深度分段条与执行模式卡片，不按引擎名写分支，并按 `scopeKey + model` 隔离执行模式回退深度，配合 `useComposerMenuAnchor` 在桌面短上沿空间自动向下翻转及整层滚动兜底。
 - 引擎外观：`src/shared/providerDisplay.ts`（显示名）、`src/shared/ui/LLMProviderLogo.tsx`（Logo）。
 
 ### 会话标签只有一个字段
@@ -215,11 +216,20 @@ HTML、PDF 导出通过 assets API 顺序读取引用的资源并内嵌 data URL
 
 上传前本地预览、导出嵌入图片以及 PDF 预览保留各自的 Blob 生命周期；编辑器里的音视频预览不走 Blob，由签名 URL 直读。媒体 URL 不持久化；注销不能清除已下载的媒体字节。
 
-全站图片预览（聊天、Markdown 预览、流程图、文件树、下载管理与代码编辑器）统一使用 `UnifiedImageViewer` 的主题化外壳（`bg-background`），支持弹窗（`createPortal`、`z-[9999]`、桌面居中/可全屏）与编辑器侧栏 `inline` 两种挂载方式。头部展示文件名、截断路径、复制按钮和统一工具栏（缩放、下载、非 SVG/非 `data:` 新标签页打开、桌面弹窗全屏、关闭）；`ImageViewerSurface` 以 `hideFooterPath` 仅在底部保留分辨率行。分辨率来自浏览器解码后的 `naturalWidth`、`naturalHeight`，按图片源隔离，缩放不改变它。入口单独传入原始路径，不把临时签名地址、`blob:` 或 `data:` 当文件路径；复制复用公共剪贴板工具，失败时在状态条中展示完整路径供手动选择。
+全站图片预览（聊天、Markdown 预览、流程图、文件树、下载管理与代码编辑器）统一使用 `UnifiedImageViewer` 的主题化外壳（`bg-background`），支持弹窗（`createPortal`、`z-[9999]`、桌面居中/可全屏）与编辑器侧栏 `inline` 两种挂载方式。头部展示文件名、精简路径、复制按钮和统一工具栏（缩放、下载、非 SVG/非 `data:` 新标签页打开、桌面弹窗全屏、关闭）；`ImageViewerSurface` 以 `hideFooterPath` 仅在底部保留分辨率行。分辨率来自浏览器解码后的 `naturalWidth`、`naturalHeight`，按图片源隔离，缩放不改变它。入口单独传入原始路径与 `projectPath`，不把临时签名地址、`blob:` 或 `data:` 当文件路径；代码编辑器、音视频/PDF 预览与图片查看器头部共用 `formatViewerDisplayPath` 精简展示（项目内显示相对路径、段数 ≥ 4 时同样按「首段/…/末2级」折叠；项目外本地路径折算家目录，段数 ≥ 4 折叠；远程 URL 去协议，段数 ≥ 3 折叠），悬停 `title`、复制按钮写入内容及复制失败状态条始终保持完整原始路径。
 
 聊天正文的图片地址识别共用 `isImageReference`，仅判断明确图片扩展名及可用的地址形式，不读取文件；本地权限仍由图片签名入口校验。
 
 聊天 Markdown 的本地文件、目录链接由聊天模块私有的 `usePathExists` 挂载时经 file-tree 批量存在性接口探测（转录已虚拟化，挂载行即贴近视口）；明确不存在或不可读的判定渲染为不可点的普通文字，其余保持可点。探测只缓存成功结果，失败结果不缓存，账号切换使缓存失效。
+
+## 多代理编排监管（`src/modules/executions/`）
+
+- API 与类型集中放在 `src/shared/api.ts`（`api.executions.*`）和 `src/shared/types.ts`（全部使用 `type`）；`execution_tasks_changed` 轻量信号已纳入 `shared/protocol/{chatEvents,frames,frameNarrowing}.ts`，在 `SessionTimelineStore` 与 `useProjectsState` 中作为非时间线信号转发为 `executionTasksChanged` 窗口事件。
+- `ExecutionTaskStrip` 挂载在总控会话输入框上方，显示活跃、近期失败或中断、工作树未清理的 Worker，终态按总控、任务和更新时间在本机收起（含 `waiting_approval` 高亮、点击跳转、停止按钮）以及崩溃重启后滞留的 `needs_review` 回调（`重投 / 忽略`）。
+- 侧栏 `buildProjectSessionTree` 除同引擎 `forkedFromSessionId` 外，还按 `orchestrationParentSessionId` 将跨引擎 worker 折叠挂在总控会话下。
+- `useExecutionEnabled` 在设置保存后刷新工作区标签页。开启时 `ExecutionsPanel` 按项目展示任务和审批；面板没有手动派发表单，派发由总控模型或外部编排器经 MCP / REST 完成，面板只在已结束、已确认停止且工作树还在的任务卡上提供续跑输入（能力接口只由设置页的引擎徽章使用）。关闭后隐藏项目编排页。侧边栏的 `ExecutionHub` 共用一份全项目任务列表来计算待审批角标和筛选任务，复用 `ExecutionTaskPanel` 处理已有任务，始终不提供派发和续跑。设置仅保留总开关、初始化脚本开关、全局并发和单轮超时。任务卡提供「移除记录」，面板提供批量「清除已结束记录」，可否移除由服务端判定（见 [providers.md](./providers.md)「本机执行 MCP」）。
+
+任务摘要中的提交数与未提交文件数允许为 `null`，表示 Git 状态未知，界面不能显示为零。
 
 ## 定制构建版本检测与本地升级提示
 

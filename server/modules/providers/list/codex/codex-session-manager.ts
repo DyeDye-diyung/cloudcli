@@ -95,7 +95,8 @@ const residentIdleTimeoutMs = (): number => {
  * One app-server process group costs about 158 MB of resident memory, so the
  * ceiling is what bounds the memory the engine can hold.
  */
-const residentMaxSessions = (): number => {
+/** Capacity reported by provider-runtime to the execution scheduler. */
+export const residentMaxSessions = (): number => {
   const configured = Number(process.env.CLOUDCLI_CODEX_RESIDENT_MAX);
   return Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : RESIDENT_MAX_SESSIONS;
 };
@@ -1006,9 +1007,9 @@ export async function acquireCodexResidentSession(
         };
       }
       console.log(
-        `[Codex] The conversation of ${options.appSessionId} moved to another thread or user; the resident process is replaced.`,
+        `[Codex] The conversation of ${options.appSessionId} changed thread, user or coordinator credentials; the resident process is replaced.`,
       );
-      disposeResidentSession(settled, 'the thread or the user changed');
+      disposeResidentSession(settled, 'thread, user or coordinator credentials changed');
     }
   }
 

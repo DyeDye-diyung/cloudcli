@@ -107,11 +107,8 @@ type ChatRun = {
   /** Sequence watermark captured when `complete` closed this run, for bounded runId replay. */
   completedLastSeq?: number;
   /**
-   * Why this run is about to end, when the end was decided here rather than
-   * by the engine: the abort path, the supersede path, and the dispatch-error
-   * safety net each stamp it before the terminal `complete` goes out. Left
-   * null for a run the engine ended itself, which is then classified from its
-   * exit code.
+   * The gateway records explicit aborts and dispatch errors. Otherwise the
+   * terminal engine frame supplies the reason for manual worker settlement.
    */
   endReason: RunOutcomeReason | null;
 };
@@ -308,10 +305,13 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
     // Every run leaves through this one branch, whichever runtime produced it
     // and whoever decided it should stop, so this is the only place that can
     // record why it ended without each provider having to remember to.
+    run.endReason ??= message.aborted === true
+      ? 'client_abort'
+      : readExitCode(message) === 0 ? 'engine_completed' : 'engine_failed';
     recordRunOutcome({
       sessionId: run.appSessionId,
       provider: run.provider,
-      reason: run.endReason ?? (readExitCode(message) === 0 ? 'engine_completed' : 'engine_failed'),
+      reason: run.endReason,
       exitCode: readExitCode(message),
       startedAt: run.startedAt,
       endedAt: run.completedAt,
@@ -500,6 +500,8 @@ export const chatRunRegistry = {
     sessionName?: string | null;
     /** Last persisted row id before this turn started, when supplied by the sender. */
     baseRowId?: string | null;
+    /** Suppresses routine terminal completion push notifications for orchestrated worker runs. */
+    suppressNotifications?: boolean;
   }): ChatRun | null {
     const existing = runs.get(input.appSessionId);
     if (existing && existing.status === 'running') {
@@ -553,6 +555,7 @@ export const chatRunRegistry = {
       // Run writers track the notification reply preview; the session-channel
       // writer (created without this) deliberately records nothing.
       appSessionId: input.appSessionId,
+      ...(input.suppressNotifications === true ? { suppressNotifications: true } : {}),
       onProviderSessionId: (providerSessionId, replacement) => {
         recordProviderSessionId(run, providerSessionId, replacement);
       },

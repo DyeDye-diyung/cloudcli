@@ -6,6 +6,7 @@ import { useWebSocket } from '@/shared/context/WebSocketContext';
 import PermissionContext from '@/modules/chat/context/PermissionContext';
 import type { ChatInterfaceProps, PermissionMode } from '@/shared/types';
 import { readDraftText, writeDraftText } from '@/shared/chatDrafts';
+import { useConfirmDialog } from '@/shared/ui';
 import { appendQuoteToDraft, buildQuoteBlock, setPendingQuoteJump } from '@/modules/chat/utils/quoteReply';
 import { shouldClearComposerAfterSchedule } from '@/modules/chat/utils/composerScheduleClear';
 import { useChatProviderState } from '@/modules/chat/hooks/useChatProviderState';
@@ -99,6 +100,7 @@ function ChatInterface({
     providerModelCatalog,
     providerModelsLoading,
     providerModelsError,
+    modelSaveFailed,
     providerModelsReload,
     providerModelActions,
     selectProviderModel,
@@ -231,6 +233,15 @@ function ChatInterface({
     }
   }, [addMessage, currentSessionId, requestLatestMessages, routeSessionId, selectedSession?.id, setTokenBudget, supportsContextClearing, t]);
 
+  // In-app confirmation ahead of the destructive /clear; `dialog` renders next
+  // to the composer command dialog below.
+  const { confirm, dialog: clearContextDialog } = useConfirmDialog();
+  const confirmClearContext = useCallback(async () => {
+    if (await confirm({ title: t('misc.clearContextConfirm'), danger: true })) {
+      await handleClearContext();
+    }
+  }, [confirm, handleClearContext, t]);
+
 
   const {
     input,
@@ -295,6 +306,7 @@ function ChatInterface({
     pendingAnswers,
     recallContentToComposer,
     askSideQuestionFromComposer,
+    dialog: composerCommandDialog,
 } = useChatComposerState({
     supportsContextClearing,
     selectedProject,
@@ -789,6 +801,7 @@ function ChatInterface({
           )}
 
           <ChatComposer
+          onNavigateToSession={onNavigateToSession}
           pendingPermissionRequests={pendingPermissionRequests}
           handlePermissionDecision={handlePermissionDecision}
           handleGrantToolPermission={handleGrantToolPermission}
@@ -820,6 +833,7 @@ function ChatInterface({
           onSelectModel={handleSelectComposerModel}
           modelsLoading={providerModelsLoading}
           modelsError={providerModelsError}
+          modelSaveFailed={modelSaveFailed}
           onReloadModels={() => void providerModelsReload()}
           tokenBudget={tokenBudget}
           onShowTokenUsage={showCostModal}
@@ -883,11 +897,7 @@ function ChatInterface({
           onForceSendQueuedDraft={canForceSendQueuedDraft ? forceSendQueuedDraft : undefined}
           backgroundSendPrompt={backgroundSendPrompt}
           onResolveBackgroundSendPrompt={resolveBackgroundSendPrompt}
-          onClearContext={supportsContextClearing ? () => {
-            if (window.confirm(t('misc.clearContextConfirm'))) {
-              void handleClearContext();
-            }
-          } : undefined}
+          onClearContext={supportsContextClearing ? () => void confirmClearContext() : undefined}
           supportsSteering={supportsSteering}
           pendingSteers={pendingSteers}
           onSteerFromComposer={supportsSteering ? steerFromComposer : undefined}
@@ -909,6 +919,10 @@ function ChatInterface({
         providerAuthStatus={providerAuthStatus}
         onSelectProviderModel={selectProviderModel}
       />
+
+      {/* In-app confirmations: composer bash commands and /clear. */}
+      {composerCommandDialog}
+      {clearContextDialog}
     </PermissionContext.Provider>
   );
 }

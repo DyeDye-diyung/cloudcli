@@ -29,6 +29,7 @@ import type {
 } from '@/shared/types.js';
 import { providerCliService } from '@/modules/providers/services/provider-cli.service.js';
 import {
+  isAntigravityOrchestratedWorker,
   readAntigravityRecentTurnProvenance,
   readAntigravityTurnProvenance,
   revokeAntigravityUnrestrictedProvenance,
@@ -1018,7 +1019,11 @@ router.get(
     res.json(createApiSuccessResponse({
       sessions,
       ...(process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
-        ? { recentTerminal: chatRunRegistry.listRecentCompletedRuns() }
+        ? {
+            recentTerminal: chatRunRegistry
+              .listRecentCompletedRuns()
+              .filter((entry) => !isAntigravityOrchestratedWorker(entry.sessionId)),
+          }
         : {}),
     }));
   }),

@@ -23,6 +23,7 @@ export {
 } from './antigravity-quota.provider.js';
 export {
   inspectAntigravityNativeTurnFailure,
+  isAntigravityOrchestratedWorker,
   parseStrictAntigravityResumeTarget,
   readAntigravityRecentTurnProvenance,
   readAntigravityTurnProvenance,

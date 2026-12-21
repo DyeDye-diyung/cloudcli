@@ -189,13 +189,21 @@ export function createProviderRuntimeService(
     },
 
     /** execution 模块按注册表发现可派发引擎，安装探测失败时保留可追踪的诊断。 */
-    async listExecutionProviders(): Promise<{ provider: LLMProvider; installed: boolean; supportsTaskExecution: boolean }[]> {
+    async listExecutionProviders() {
       return Promise.all(dependencies.listProviders().map(async (provider) => {
         try {
-          return { provider: provider.id, installed: Boolean(provider.runtime && (await provider.auth.getStatus()).installed), supportsTaskExecution: provider.runtime.supportsTaskExecution === true };
+          return {
+            provider: provider.id,
+            // Capacity comes from the engine's own declaration (interface
+            // contract); no engine-id branching in the generic service.
+            maxConcurrency: provider.runtime.getExecutionMaxConcurrency?.() ?? null,
+            installed: Boolean(provider.runtime && (await provider.auth.getStatus()).installed),
+            supportsTaskExecution: provider.runtime.supportsTaskExecution === true,
+            supportsCoordinator: provider.runtime.supportsCoordinator === true,
+          };
         } catch (error) {
           console.warn(`[ProviderRuntime] ${provider.id} 安装探测失败`, error);
-          return { provider: provider.id, installed: false, supportsTaskExecution: false };
+          return { provider: provider.id, maxConcurrency: null, installed: false, supportsTaskExecution: false, supportsCoordinator: false };
         }
       }));
     },

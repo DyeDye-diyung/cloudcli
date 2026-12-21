@@ -6,9 +6,10 @@ import test from 'node:test';
 
 import Database from 'better-sqlite3';
 
-import { closeConnection, initializeDatabase } from '@/modules/database/index.js';
+import { closeConnection, executionsDb, initializeDatabase } from '@/modules/database/index.js';
 import {
   inspectAntigravityNativeTurnFailure,
+  isAntigravityOrchestratedWorker,
   parseStrictAntigravityResumeTarget,
   readAntigravityRecentTurnProvenance,
   revokeAntigravityUnrestrictedProvenance,
@@ -95,6 +96,85 @@ test('turn provenance records, verifies, and revokes unrestricted mode', async (
     assert.ok(target);
     assert.equal(verifyAntigravityStrictProvenance(sessionId, target, 'bypassPermissions'), true);
     assert.equal(verifyAntigravityStrictProvenance(sessionId, target, 'acceptEdits'), false);
+
+    const workerSessionId = '33333333-3333-4333-8333-333333333333';
+    const workerNativeId = '44444444-4444-4444-8444-444444444444';
+    recordAntigravityTurnProvenance({
+      sessionId: workerSessionId,
+      nativeId: workerNativeId,
+      projectPath: '/tmp/project',
+      nativeStep: 1,
+      nativeModel: 'gemini-4-carbon-high',
+      permissionMode: 'default',
+      skipPermissions: false,
+    });
+    executionsDb.createTaskWithRun({
+      task: {
+        task_id: 'task-worker-1',
+        principal_key: 'ui:1',
+        request_id: 'req-worker-1',
+        request_fingerprint: 'fp-1',
+        user_id: 1,
+        caller_type: 'ui',
+        coordinator_session_id: null,
+        parent_task_id: null,
+        batch_id: null,
+        depth: 0,
+        project_path: '/tmp/project',
+        workspace_mode: 'inplace',
+        cwd: '/tmp/project',
+        worktree_path: null,
+        worktree_branch: null,
+        base_branch: null,
+        base_commit_sha: null,
+        worktree_created: 0,
+        worktree_cleaned_at: null,
+        provider: 'antigravity',
+        model: 'gemini-4-carbon',
+        effort: 'high',
+        permission_mode: 'default',
+        worker_session_id: workerSessionId,
+        notify_mode: 'none',
+        timeout_sec: 300,
+        state: 'failed',
+        stop_confirmed: 1,
+        current_run_id: 'run-worker-1',
+        last_head_commit_sha: null,
+        summary_json: null,
+        error: 'quota',
+        started_at: '2026-12-21T00:00:00.000Z',
+        ended_at: '2026-12-21T00:01:00.000Z',
+      },
+      run: {
+        run_id: 'run-worker-1',
+        task_id: 'task-worker-1',
+        principal_key: 'ui:1',
+        request_id: 'req-worker-1',
+        request_fingerprint: 'fp-1',
+        trigger: 'dispatch',
+        attempt_no: 1,
+        prompt: 'worker task',
+        state: 'failed',
+        stop_confirmed: 1,
+        response_preview: '',
+        events_path: path.join(tmpDir, 'events.jsonl'),
+        error: 'quota',
+        started_at: '2026-12-21T00:00:00.000Z',
+        ended_at: '2026-12-21T00:01:00.000Z',
+      },
+    });
+    const workerTarget = parseStrictAntigravityResumeTarget({
+      requestId: 'b'.repeat(32),
+      nativeId: workerNativeId,
+      projectPath: '/tmp/project',
+      nativeStep: 1,
+      nativeModel: 'gemini-4-carbon-high',
+      permissionMode: 'default',
+    });
+    assert.ok(workerTarget);
+    assert.equal(isAntigravityOrchestratedWorker(workerSessionId), true);
+    assert.deepEqual(readAntigravityRecentTurnProvenance(workerSessionId), []);
+    assert.equal(verifyAntigravityStrictProvenance(workerSessionId, workerTarget, 'default'), false);
 
     revokeAntigravityUnrestrictedProvenance(sessionId);
     assert.equal(verifyAntigravityStrictProvenance(sessionId, target, 'bypassPermissions'), false);

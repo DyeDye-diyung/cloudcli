@@ -43,6 +43,7 @@ import type {
   SessionBackgroundWork,
 } from '@/shared/types.js';
 import {
+  AppError,
   createCompleteMessage,
   createNormalizedMessage,
   generateMessageId,
@@ -79,12 +80,13 @@ import {
   resolveAntigravityModelArgs,
 } from './antigravity-model-effort.js';
 import type { AntigravityAcpClient } from './antigravity-acp-client.js';
-import { AntigravityAcpSessionManager } from './antigravity-acp-session-manager.js';
+import { AntigravityAcpSessionManager, readMaxResidentSessions } from './antigravity-acp-session-manager.js';
 import { AntigravityAcpTranslator } from './antigravity-acp-translator.js';
 import { antigravityAcpCards, formatQuestionAnswers } from './antigravity-acp-bridge.js';
 import { ANTIGRAVITY_QUESTION_TOOL as QUESTION_TOOL_NAME } from './antigravity-question.js';
 import {
   inspectAntigravityNativeTurnFailure,
+  isAntigravityOrchestratedWorker,
   parseStrictAntigravityResumeTarget,
   readNativeUserStep,
   recordAntigravityTurnProvenance,
@@ -147,13 +149,18 @@ async function persistAntigravityTokenUsage(sessionId: string, tokenBudget: unkn
  * Reads one engine usage record (`step_update.usage` or `result.usage`) into
  * the used/input/output triplet shared by the token budget frames and the
  * persisted snapshot. Missing numbers count as zero; `total_tokens` wins as
- * the used value, otherwise input + output.
+ * the used value, otherwise input + output. agy bills cache reads only in
+ * `total_tokens` (`input_tokens` stays fresh-only), so the difference folds
+ * into the input half — the same "input includes cache hits" reading every
+ * other provider's cumulative block reports.
  */
 function readAntigravityUsageRecord(usage: AnyRecord | null): ProviderCumulativeTokenUsage {
-  const inputTokens = Number(usage?.input_tokens ?? usage?.inputTokens ?? usage?.prompt_tokens ?? 0) || 0;
+  const freshInputTokens = Number(usage?.input_tokens ?? usage?.inputTokens ?? usage?.prompt_tokens ?? 0) || 0;
   const outputTokens = Number(usage?.output_tokens ?? usage?.outputTokens ?? usage?.completion_tokens ?? usage?.candidates_tokens ?? 0) || 0;
-  const used = Number(usage?.total_tokens ?? usage?.totalTokens ?? (inputTokens + outputTokens)) || 0;
-  return { used, inputTokens, outputTokens };
+  const used = Number(usage?.total_tokens ?? usage?.totalTokens ?? (freshInputTokens + outputTokens)) || 0;
+  // Zero for records whose input already includes cache (used == input + output).
+  const cacheTokens = Math.max(0, used - freshInputTokens - outputTokens);
+  return { used, inputTokens: freshInputTokens + cacheTokens, outputTokens };
 }
 
 /**
@@ -517,9 +524,47 @@ export async function closeAntigravityAcpSessions(): Promise<void> {
 }
 
 export class AntigravityRuntimeProvider implements IProviderRuntime {
+  /** Supports strictResume (checkResumeSource), full session-work tracking, process cap, and cancel confirmation. */
+  readonly supportsTaskExecution = true;
+  /** Dedicated `agy acp` process per session supports model-invisible per-session MCP injection. */
+  readonly supportsCoordinator = true;
+  /** Engine resident capacity for the execution scheduler; reread on every scheduler poll. */
+  getExecutionMaxConcurrency(): number | null {
+    return readMaxResidentSessions();
+  }
+
   readonly backgroundTasks = {
     list: (sessionId: string) => getAntigravityBackgroundTasksForSession(sessionId),
   };
+
+  /** Whether the session still has an active turn, ACP startup, background work, or pending cards. */
+  hasSessionWork(sessionId: string): boolean {
+    if (acpActiveTurns.has(sessionId) || activeProcesses.has(sessionId)) {
+      return true;
+    }
+    if (antigravityBackgroundWork.hasSession(sessionId)) {
+      return true;
+    }
+    if (antigravityAcpCards.listForSession(sessionId).length > 0) {
+      return true;
+    }
+    return acpManagerInstance?.hasSessionWork(sessionId) ?? false;
+  }
+
+  /** Blocks new ACP turns while the session is being reclaimed or merged. */
+  closeSessionAdmission(sessionId: string): void {
+    getAcpManager().closeSessionAdmission(sessionId);
+  }
+
+  /** Re-enables ACP turns after reclamation/merge finishes or is aborted. */
+  openSessionAdmission(sessionId: string): void {
+    getAcpManager().openSessionAdmission(sessionId);
+  }
+
+  /** Releases an idle resident ACP process for the session. */
+  releaseSession(sessionId: string): void {
+    acpManagerInstance?.releaseSession(sessionId);
+  }
 
   /**
    * The agents and backgrounded commands the Antigravity sessions still wait
@@ -803,24 +848,28 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
           || error !== null
           || (code !== 0 && !streamInterruptedResult);
         if (!failed) {
-          notifyRunStopped({
-            userId: normalizedUserId,
-            provider: PROVIDER,
-            sessionId: finalSessionId,
-            sessionName: sessionSummary,
-            stopReason: 'completed',
-          });
+          if (options.suppressNotifications !== true) {
+            notifyRunStopped({
+              userId: normalizedUserId,
+              provider: PROVIDER,
+              sessionId: finalSessionId,
+              sessionName: sessionSummary,
+              stopReason: 'completed',
+            });
+          }
         } else {
-          notifyRunFailed({
-            userId: normalizedUserId,
-            provider: PROVIDER,
-            sessionId: finalSessionId,
-            sessionName: sessionSummary,
-            error: error
-              || (sawErrorResult
-                ? (errorResultMessage || 'Antigravity CLI reported an error result.')
-                : describeFailure(code)),
-          });
+          if (options.suppressNotifications !== true) {
+            notifyRunFailed({
+              userId: normalizedUserId,
+              provider: PROVIDER,
+              sessionId: finalSessionId,
+              sessionName: sessionSummary,
+              error: error
+                || (sawErrorResult
+                  ? (errorResultMessage || 'Antigravity CLI reported an error result.')
+                  : describeFailure(code)),
+            });
+          }
         }
         releaseBackgroundKeys();
       };
@@ -1390,13 +1439,15 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         const wasAborted = abortedProcessKeys.delete(processKey);
         if (wasAborted) {
           releaseBackgroundKeys();
-          notifyRunStopped({
-            userId: writer.userId != null ? String(writer.userId) : null,
-            provider: PROVIDER,
-            sessionId: sessionId || capturedSessionId || processKey,
-            sessionName: sessionSummary,
-            stopReason: 'aborted',
-          });
+          if (options.suppressNotifications !== true) {
+            notifyRunStopped({
+              userId: writer.userId != null ? String(writer.userId) : null,
+              provider: PROVIDER,
+              sessionId: sessionId || capturedSessionId || processKey,
+              sessionName: sessionSummary,
+              stopReason: 'aborted',
+            });
+          }
           settleOnce(() => resolve({ sessionId: capturedSessionId || sessionId, success: true, aborted: true }));
           return;
         }
@@ -1488,6 +1539,15 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       ?? (legacySkipPermissions ? 'bypassPermissions' : 'default');
     const sessionSummary = readOptionalString(options.sessionSummary);
     const providerSessionId = sessionId ? context.resolveProviderSessionId(sessionId) : null;
+    const requireBoundNativeSession = options.strictResume === true;
+    const residentBetweenTurns = options.residentBetweenTurns !== false;
+    const suppressNotifications = options.suppressNotifications === true;
+    if (requireBoundNativeSession && !providerSessionId) {
+      throw new AppError(`Antigravity strict resume failed: no native conversation is bound to "${sessionId ?? 'unknown'}".`, {
+        code: 'PROVIDER_SESSION_LOST',
+        statusCode: 409,
+      });
+    }
 
     const enginePath = tryResolveEnginePath();
     if (!enginePath) {
@@ -1585,13 +1645,15 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         completeSent = true;
         writer.send(createCompleteMessage({ provider: PROVIDER, sessionId: capturedSessionId, exitCode: 0, aborted: true }));
       }
-      notifyRunStopped({
-        userId: writer.userId != null ? String(writer.userId) : null,
-        provider: PROVIDER,
-        sessionId,
-        sessionName: sessionSummary,
-        stopReason: 'aborted',
-      });
+      if (!suppressNotifications) {
+        notifyRunStopped({
+          userId: writer.userId != null ? String(writer.userId) : null,
+          provider: PROVIDER,
+          sessionId,
+          sessionName: sessionSummary,
+          stopReason: 'aborted',
+        });
+      }
       settled = true;
       return { sessionId: capturedSessionId, success: true, aborted: true };
     };
@@ -1607,6 +1669,9 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       if (strictResume && !verifyAntigravityStrictProvenance(sessionId, strictResume, permissionMode)) {
         throw new Error('Strict Antigravity resume provenance rejected');
       }
+      // The managed execution bridge spawns from the engine's own config with
+      // this session's id in the process environment (see the ACP session
+      // manager), so no per-session MCP injection is needed here.
       const handle = await manager.acquire(sessionKey, {
         cwd,
         resumeProviderSessionId: providerSessionId,
@@ -1624,7 +1689,7 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
             && verifyAntigravityStrictProvenance(sessionId, strictResume, 'bypassPermissions'),
         ),
       });
-      release = () => manager.release(sessionKey, handle);
+      release = () => manager.release(sessionKey, handle, { residentBetweenTurns });
       capturedSessionId = handle.sessionId;
       if (
         strictResume
@@ -1652,7 +1717,7 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       // model's fresh output. A global substring match used to misclassify a
       // short first real chunk that happened to occur anywhere in the tail,
       // dropping it and leaving the client's streamed placeholder unable to
-      // reconcile with the persisted row (docs/design/agy回放守卫游标判定.md).
+      // reconcile with the persisted row (docs/archive/agy回放守卫游标判定_2026-12-20.md).
       let replayGuard: {
         tailText: string | null;
         tailReady: boolean;
@@ -2537,7 +2602,7 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       const prePromptNativeStep = sessionId ? readNativeUserStep(handle.sessionId) : null;
       let recordedProvenanceStep: number | null = null;
       syncTurnProvenance = () => {
-        if (!sessionId) return;
+        if (!sessionId || isAntigravityOrchestratedWorker(sessionId)) return;
         const currentStep = readNativeUserStep(handle.sessionId);
         if (currentStep === null) return;
         if (prePromptNativeStep !== null && currentStep <= prePromptNativeStep) return;
@@ -2554,7 +2619,13 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         });
       };
       resolveTurnFailureMetadata = async () => {
-        if (watchdogExpired || cancellation.signal.aborted || !sessionId || !handle?.sessionId) {
+        if (
+          watchdogExpired
+          || cancellation.signal.aborted
+          || !sessionId
+          || !handle?.sessionId
+          || isAntigravityOrchestratedWorker(sessionId)
+        ) {
           return {};
         }
         let latest: { settled: boolean; terminalCode: string | null; nativeStep: number | null } = {
@@ -2642,13 +2713,15 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
           provider: PROVIDER,
           isError: true,
         }));
-        notifyRunFailed({
-          userId: writer.userId != null ? String(writer.userId) : null,
-          provider: PROVIDER,
-          sessionId,
-          sessionName: sessionSummary,
-          error: failure,
-        });
+        if (!suppressNotifications) {
+          notifyRunFailed({
+            userId: writer.userId != null ? String(writer.userId) : null,
+            provider: PROVIDER,
+            sessionId,
+            sessionName: sessionSummary,
+            error: failure,
+          });
+        }
         settled = true;
         throw new Error(failure);
       };
@@ -2934,13 +3007,15 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         writer.send(completeMsg);
       }
 
-      notifyRunStopped({
-        userId: writer.userId != null ? String(writer.userId) : null,
-        provider: PROVIDER,
-        sessionId,
-        sessionName: sessionSummary,
-        stopReason: 'completed',
-      });
+      if (!suppressNotifications) {
+        notifyRunStopped({
+          userId: writer.userId != null ? String(writer.userId) : null,
+          provider: PROVIDER,
+          sessionId,
+          sessionName: sessionSummary,
+          stopReason: 'completed',
+        });
+      }
       settled = true;
       return {
         sessionId: capturedSessionId,
@@ -2974,13 +3049,15 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
           ...terminalMetadata,
         }));
       }
-      notifyRunFailed({
-        userId: writer.userId != null ? String(writer.userId) : null,
-        provider: PROVIDER,
-        sessionId,
-        sessionName: sessionSummary,
-        error: failure,
-      });
+      if (!suppressNotifications) {
+        notifyRunFailed({
+          userId: writer.userId != null ? String(writer.userId) : null,
+          provider: PROVIDER,
+          sessionId,
+          sessionName: sessionSummary,
+          error: failure,
+        });
+      }
       settled = true;
       throw error instanceof Error ? error : new Error(failure);
     } finally {

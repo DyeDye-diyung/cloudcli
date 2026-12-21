@@ -71,3 +71,18 @@ test('buildAntigravitySubprocessEnv drops stale inherited DISPLAY', () => {
     }
   }
 });
+
+test('buildAntigravitySubprocessEnv drops stale inherited CLOUDCLI_EXECUTION_SESSION', () => {
+  const previousSession = process.env.CLOUDCLI_EXECUTION_SESSION;
+  process.env.CLOUDCLI_EXECUTION_SESSION = 'foreign-instance-session-id';
+  try {
+    const env = buildAntigravitySubprocessEnv();
+    assert.equal(env.CLOUDCLI_EXECUTION_SESSION, undefined);
+  } finally {
+    if (previousSession === undefined) {
+      delete process.env.CLOUDCLI_EXECUTION_SESSION;
+    } else {
+      process.env.CLOUDCLI_EXECUTION_SESSION = previousSession;
+    }
+  }
+});

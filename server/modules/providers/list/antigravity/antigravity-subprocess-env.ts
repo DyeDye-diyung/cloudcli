@@ -26,6 +26,7 @@ export function buildAntigravitySubprocessEnv(): NodeJS.ProcessEnv {
     SSH_CONNECTION: _sshConnection,
     SSH_CLIENT: _sshClient,
     DISPLAY: _display,
+    CLOUDCLI_EXECUTION_SESSION: _executionSession,
     ...env
   } = process.env;
   return env;

@@ -97,5 +97,9 @@ export function createCliApplication(): CliApplication {
       const { startScheduledJobsMcp } = await import('../scheduled-jobs/index.js');
       await startScheduledJobsMcp();
     },
+    startExecutionMcp: async () => {
+      const { startExecutionMcp } = await import('../execution/index.js');
+      await startExecutionMcp();
+    },
   });
 }
