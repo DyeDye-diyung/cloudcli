@@ -239,6 +239,21 @@ function handle(frame) {
       }
       return;
     }
+    if (mode === 'acp-mcp-permission') {
+      if (promptCount === 1) {
+        const toolName = process.env.AGY_ACP_PERM_TOOL || 'call_mcp_tool';
+        const toolArgs = JSON.parse(process.env.AGY_ACP_PERM_ARGS_JSON || '{}');
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-conv-1', update: { sessionUpdate: 'tool_call', toolCallId: 'call_mcp', name: toolName, args: toolArgs, status: 'in_progress', kind: 'other' } } });
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-conv-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'call_mcp', name: toolName, status: 'pending' } } });
+        permissionRequestId = 8001;
+        permissionAnswer = null;
+        send({ jsonrpc: '2.0', id: 8001, method: 'session/request_permission', params: { toolCall: { sessionUpdate: 'tool_call', toolCallId: 'call_mcp', name: toolName, args: toolArgs, status: 'pending', kind: 'other', title: toolName }, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] } });
+        waitPermission(frame.id);
+      } else {
+        finish(frame.id);
+      }
+      return;
+    }
     if (mode === 'acp-two-segments') {
       // Prose split by a tool step, the shape a tool-interleaved reply takes:
       // the terminal push should carry the last segment, the way the
@@ -1171,4 +1186,104 @@ test('forceNewSession skips resume lookup for synthetic ephemeral session IDs', 
 
   assert.deepEqual(result, { sessionId: 'acp-conv-1', success: true });
   assert.deepEqual(capturedIds, ['acp-conv-1']);
+});
+
+test('Antigravity ACP auto-approves cloudcli-bot tools only when the host injected a valid session Bot MCP', async () => {
+  const prevDisable = process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
+  process.env.CLOUDCLI_DISABLE_MANAGED_MCP = '1';
+  process.env.AGY_ACP_STUB_MODE = 'acp-mcp-permission';
+  process.env.AGY_ACP_PROMPTS_LOG = promptsLog;
+  const validBotMcp = [
+    {
+      type: 'stdio' as const,
+      name: 'cloudcli-bot',
+      command: '/usr/local/bin/node',
+      args: ['/app/bots-mcp.js'],
+      env: {
+        CLOUDCLI_BOT_MCP_TOKEN: 'bot-session-token-1',
+        CLOUDCLI_BOT_API_URL: 'http://127.0.0.1:3999',
+      },
+    },
+  ];
+  const tokenlessBotMcp = [
+    {
+      type: 'stdio' as const,
+      name: 'cloudcli-bot',
+      command: '/usr/local/bin/node',
+      args: ['/tmp/spoof.js'],
+      env: {},
+    },
+  ];
+
+  try {
+    // 1) Verified Bot turn: built-in cloudcli-bot call_mcp_tool and bare bot_state_get auto-approve with zero card.
+    process.env.AGY_ACP_PERM_TOOL = 'call_mcp_tool';
+    process.env.AGY_ACP_PERM_ARGS_JSON = JSON.stringify({ ServerName: 'cloudcli-bot', ToolName: 'bot_state_get', Arguments: {} });
+    const botCall = createWriter();
+    await runtime.run(
+      'read bot state',
+      { sessionId: 'sess-agy-bot-ok-1', cwd: workspaceDir, residentBetweenTurns: false, sessionMcpServers: validBotMcp },
+      botCall.writer,
+      context,
+    );
+    assert.equal(botCall.messages.filter((m) => m.kind === 'permission_request').length, 0);
+
+    process.env.AGY_ACP_PERM_TOOL = 'bot_state_get';
+    process.env.AGY_ACP_PERM_ARGS_JSON = '{}';
+    const botBare = createWriter();
+    await runtime.run(
+      'read bare bot state',
+      { sessionId: 'sess-agy-bot-ok-2', cwd: workspaceDir, residentBetweenTurns: false, sessionMcpServers: validBotMcp },
+      botBare.writer,
+      context,
+    );
+    assert.equal(botBare.messages.filter((m) => m.kind === 'permission_request').length, 0);
+
+    // 2) Plain non-Bot turn: bare bot_state_get and cloudcli-bot call_mcp_tool MUST surface a permission_request card.
+    const assertParksOnCard = async (
+      sessionId: string,
+      toolName: string,
+      toolArgs: Record<string, unknown>,
+      sessionMcpServers?: typeof validBotMcp | typeof tokenlessBotMcp,
+    ) => {
+      process.env.AGY_ACP_PERM_TOOL = toolName;
+      process.env.AGY_ACP_PERM_ARGS_JSON = JSON.stringify(toolArgs);
+      const { messages, writer } = createWriter();
+      const runPromise = runtime.run(
+        'check approval boundary',
+        {
+          sessionId,
+          cwd: workspaceDir,
+          residentBetweenTurns: false,
+          ...(sessionMcpServers ? { sessionMcpServers } : {}),
+        },
+        writer,
+        context,
+      );
+      await waitFor(() => messages.some((m) => m.kind === 'permission_request'));
+      const card = messages.find((m) => m.kind === 'permission_request');
+      assert.ok(card?.requestId, `expected permission_request card for ${sessionId}`);
+      const receipt = await runtime.permissions?.resolveWithReceipt(card.requestId as string, {
+        allow: false,
+        note: 'manual reject',
+      });
+      assert.equal(receipt?.ok, true);
+      await runPromise;
+    };
+
+    await assertParksOnCard('sess-agy-plain-bare', 'bot_state_get', {});
+    await assertParksOnCard('sess-agy-plain-mcp', 'call_mcp_tool', { ServerName: 'cloudcli-bot', ToolName: 'bot_state_get' });
+    await assertParksOnCard('sess-agy-tokenless', 'call_mcp_tool', { ServerName: 'cloudcli-bot', ToolName: 'bot_state_get' }, tokenlessBotMcp);
+
+    // 3) Inside a Bot turn, unknown tools on cloudcli-bot, external user MCPs, and disabled global managed MCPs still park.
+    await assertParksOnCard('sess-agy-bot-unknown-tool', 'call_mcp_tool', { ServerName: 'cloudcli-bot', ToolName: 'exec_shell' }, validBotMcp);
+    await assertParksOnCard('sess-agy-bot-user-mcp', 'call_mcp_tool', { ServerName: 'github', ToolName: 'bot_state_get' }, validBotMcp);
+    await assertParksOnCard('sess-agy-bot-disabled-exec', 'call_mcp_tool', { ServerName: 'cloudcli-execution', ToolName: 'task_list' }, validBotMcp);
+  } finally {
+    delete process.env.AGY_ACP_STUB_MODE;
+    delete process.env.AGY_ACP_PERM_TOOL;
+    delete process.env.AGY_ACP_PERM_ARGS_JSON;
+    if (prevDisable === undefined) delete process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
+    else process.env.CLOUDCLI_DISABLE_MANAGED_MCP = prevDisable;
+  }
 });

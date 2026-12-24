@@ -15,11 +15,14 @@ export {
   buildCodexTitleIsolationConfig,
   CODEX_TASK_MCP_NAME,
   CODEX_HOST_CREDENTIAL_ENV_NAMES,
+  hasInjectedSessionBotMcp,
   isAutoApprovedManagedMcpTool,
+  isManagedSessionBotMcpServer,
   isMcpToolName,
   normalizeMcpToolResult,
   normalizeMemoryFactBody,
 } from './utils.js';
+export type { AutoApprovedManagedMcpContext } from './utils.js';
 export type {
   AnyRecord,
   CodexSessionTitleTarget,

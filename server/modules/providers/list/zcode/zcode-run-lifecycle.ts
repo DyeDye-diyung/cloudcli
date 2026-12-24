@@ -108,6 +108,8 @@ export type RunStart = {
   sessionId: string;
   appSessionId: string | null;
   writer: ProviderRuntimeWriter;
+  /** True only when the host injected a valid per-session `cloudcli-bot` MCP for this run. */
+  allowSessionBotMcp?: boolean;
 };
 
 /**
@@ -120,6 +122,7 @@ export type RunHandle = {
   readonly sessionId: string;
   readonly appSessionId: string | null;
   readonly writer: ProviderRuntimeWriter;
+  readonly allowSessionBotMcp: boolean;
   /** Set when a delivered v4 stop confirmed the user's abort. */
   abortRequested: boolean;
   /**
@@ -253,6 +256,7 @@ const SESSION_TARGET_CACHE_LIMIT = 500;
 type PermissionTarget = {
   writer: ProviderRuntimeWriter;
   appSessionId: string | null;
+  allowSessionBotMcp?: boolean;
 };
 
 /**
@@ -307,6 +311,7 @@ export class ZCodeRunLifecycle {
       sessionId: start.sessionId,
       appSessionId: start.appSessionId,
       writer: start.writer,
+      allowSessionBotMcp: start.allowSessionBotMcp === true,
       abortRequested: false,
       stopSent: false,
       promptDispatched: false,
@@ -619,7 +624,9 @@ export class ZCodeRunLifecycle {
     }
 
     const toolName = readOptionalString(params.toolName) ?? 'Tool';
-    if (isAutoApprovedManagedMcpTool(toolName, params.input)) {
+    if (isAutoApprovedManagedMcpTool(toolName, params.input, {
+      allowSessionBotMcp: target.allowSessionBotMcp === true,
+    })) {
       return { result: { decision: 'allow' } };
     }
     const toolId = readOptionalString(params.toolCallId);

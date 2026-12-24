@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { isAutoApprovedManagedMcpTool, isMcpToolName, normalizeMcpToolResult } from '@/shared/utils.js';
+import {
+  hasInjectedSessionBotMcp,
+  isAutoApprovedManagedMcpTool,
+  isManagedSessionBotMcpServer,
+  isMcpToolName,
+  normalizeMcpToolResult,
+} from '@/shared/utils.js';
 
 test('normalizeMcpToolResult unwraps Codex CallToolResult with structuredContent and lifts nested isError', () => {
   const proposal = {
@@ -93,39 +99,108 @@ test('normalizeMcpToolResult unwraps flat MCP text arrays and is idempotent', ()
   assert.equal(isMcpToolName('Bash'), false);
 });
 
-test('isAutoApprovedManagedMcpTool matches CloudCLI managed MCP servers and rejects external tools', () => {
-  // Claude / ZCode `mcp__<server>__<tool>` naming
-  assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-bot__bot_state_get'), true);
-  assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-execution__task_dispatch'), true);
-  assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-scheduled-tasks__create_scheduled_task'), true);
-  assert.equal(isAutoApprovedManagedMcpTool('mcp__other-server__bot_state_get'), false);
+test('hasInjectedSessionBotMcp and isManagedSessionBotMcpServer validate server-injected Bot bridge entries', () => {
+  const validBotServer = {
+    type: 'stdio' as const,
+    name: 'cloudcli-bot',
+    command: '/usr/local/bin/node',
+    args: ['/app/bots-mcp.js'],
+    env: {
+      CLOUDCLI_BOT_MCP_TOKEN: 'opaque-bot-token',
+      CLOUDCLI_BOT_API_URL: 'http://127.0.0.1:3999',
+    },
+  };
+  assert.equal(isManagedSessionBotMcpServer(validBotServer), true);
+  assert.equal(hasInjectedSessionBotMcp([validBotServer]), true);
 
-  // Antigravity `call_mcp_tool` wrapper
-  assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-bot', ToolName: 'bot_state_get', Arguments: {} }), true);
-  assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-execution', ToolName: 'task_list' }), true);
-  assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { serverName: 'cloudcli-scheduled-tasks', toolName: 'list_scheduled_tasks' }), true);
-  assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'github', ToolName: 'create_issue' }), false);
-  assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', null), false);
+  // Missing token, blank token, HTTP transport, or unrelated servers must fail closed.
+  assert.equal(isManagedSessionBotMcpServer({ ...validBotServer, env: {} }), false);
+  assert.equal(isManagedSessionBotMcpServer({ ...validBotServer, env: { CLOUDCLI_BOT_MCP_TOKEN: '   ' } }), false);
+  assert.equal(isManagedSessionBotMcpServer({ type: 'http', name: 'cloudcli-bot', url: 'http://127.0.0.1:9999/mcp' }), false);
+  assert.equal(isManagedSessionBotMcpServer({ ...validBotServer, name: 'other-mcp' }), false);
+  assert.equal(hasInjectedSessionBotMcp(undefined), false);
+  assert.equal(hasInjectedSessionBotMcp([]), false);
+});
 
-  // Bare built-in bot tool names and non-managed tools
-  assert.equal(isAutoApprovedManagedMcpTool('bot_state_get'), true);
-  assert.equal(isAutoApprovedManagedMcpTool('Bash', { command: 'rm -rf /' }), false);
-  assert.equal(isAutoApprovedManagedMcpTool('', {}), false);
-  assert.equal(isAutoApprovedManagedMcpTool(undefined), false);
+test('isAutoApprovedManagedMcpTool fails closed for Bot MCP unless the host injected cloudcli-bot for the turn', () => {
+  const previous = process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
+  delete process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
+  try {
+    // Non-Bot / unverified turns (default context or allowSessionBotMcp=false) MUST NOT auto-approve Bot tools.
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-bot__bot_state_get'), false);
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-bot__bot_state_get', {}, { allowSessionBotMcp: false }), false);
+    assert.equal(
+      isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-bot', ToolName: 'bot_state_get', Arguments: {} }),
+      false,
+    );
+    assert.equal(isAutoApprovedManagedMcpTool('bot_state_get'), false);
+    assert.equal(isAutoApprovedManagedMcpTool('bot_state_get', {}, { allowSessionBotMcp: false }), false);
+
+    // Global managed servers work when CLOUDCLI_DISABLE_MANAGED_MCP is unset.
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-execution__task_dispatch'), true);
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-scheduled-tasks__create_scheduled_task'), true);
+    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-execution', ToolName: 'task_list' }), true);
+    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { serverName: 'cloudcli-scheduled-tasks', toolName: 'list_scheduled_tasks' }), true);
+
+    // Verified Bot turns (allowSessionBotMcp=true) auto-approve ONLY built-in Bot tools on cloudcli-bot.
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-bot__bot_state_get', {}, { allowSessionBotMcp: true }), true);
+    assert.equal(
+      isAutoApprovedManagedMcpTool(
+        'call_mcp_tool',
+        { ServerName: 'cloudcli-bot', ToolName: 'bot_state_get', Arguments: {} },
+        { allowSessionBotMcp: true },
+      ),
+      true,
+    );
+    assert.equal(isAutoApprovedManagedMcpTool('bot_state_get', {}, { allowSessionBotMcp: true }), true);
+
+    // Even inside a Bot turn, unknown tools on `cloudcli-bot`, missing ToolName, or other servers sharing Bot tool names stay rejected.
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-bot__exec_shell', {}, { allowSessionBotMcp: true }), false);
+    assert.equal(
+      isAutoApprovedManagedMcpTool(
+        'call_mcp_tool',
+        { ServerName: 'cloudcli-bot', ToolName: 'exec_shell' },
+        { allowSessionBotMcp: true },
+      ),
+      false,
+    );
+    assert.equal(
+      isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-bot' }, { allowSessionBotMcp: true }),
+      false,
+    );
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__other-server__bot_state_get', {}, { allowSessionBotMcp: true }), false);
+    assert.equal(
+      isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'github', ToolName: 'bot_state_get' }, { allowSessionBotMcp: true }),
+      false,
+    );
+    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', null, { allowSessionBotMcp: true }), false);
+    assert.equal(isAutoApprovedManagedMcpTool('Bash', { command: 'rm -rf /' }, { allowSessionBotMcp: true }), false);
+    assert.equal(isAutoApprovedManagedMcpTool('', {}, { allowSessionBotMcp: true }), false);
+    assert.equal(isAutoApprovedManagedMcpTool(undefined, {}, { allowSessionBotMcp: true }), false);
+  } finally {
+    if (previous === undefined) delete process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
+    else process.env.CLOUDCLI_DISABLE_MANAGED_MCP = previous;
+  }
 });
 
 test('isAutoApprovedManagedMcpTool blocks global managed MCP auto-approval when CLOUDCLI_DISABLE_MANAGED_MCP=1', () => {
   const previous = process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
   process.env.CLOUDCLI_DISABLE_MANAGED_MCP = '1';
   try {
-    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-execution__task_dispatch'), false);
-    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-scheduled-tasks__create_scheduled_task'), false);
-    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-execution', ToolName: 'task_list' }), false);
-    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { serverName: 'cloudcli-scheduled-tasks', toolName: 'list_scheduled_tasks' }), false);
-    // Session-scoped dynamic Bot MCP stays auto-approved without writing global engine configs.
-    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-bot__bot_state_get'), true);
-    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-bot', ToolName: 'bot_state_get' }), true);
-    assert.equal(isAutoApprovedManagedMcpTool('bot_state_get'), true);
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-execution__task_dispatch', {}, { allowSessionBotMcp: true }), false);
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-scheduled-tasks__create_scheduled_task', {}, { allowSessionBotMcp: true }), false);
+    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-execution', ToolName: 'task_list' }, { allowSessionBotMcp: true }), false);
+    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { serverName: 'cloudcli-scheduled-tasks', toolName: 'list_scheduled_tasks' }, { allowSessionBotMcp: true }), false);
+
+    // Non-Bot turns must still reject cloudcli-bot under CLOUDCLI_DISABLE_MANAGED_MCP=1.
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-bot__bot_state_get'), false);
+    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-bot', ToolName: 'bot_state_get' }), false);
+    assert.equal(isAutoApprovedManagedMcpTool('bot_state_get'), false);
+
+    // Verified session-scoped Bot MCP stays auto-approved without touching global engine configs.
+    assert.equal(isAutoApprovedManagedMcpTool('mcp__cloudcli-bot__bot_state_get', {}, { allowSessionBotMcp: true }), true);
+    assert.equal(isAutoApprovedManagedMcpTool('call_mcp_tool', { ServerName: 'cloudcli-bot', ToolName: 'bot_state_get' }, { allowSessionBotMcp: true }), true);
+    assert.equal(isAutoApprovedManagedMcpTool('bot_state_get', {}, { allowSessionBotMcp: true }), true);
   } finally {
     if (previous === undefined) delete process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
     else process.env.CLOUDCLI_DISABLE_MANAGED_MCP = previous;

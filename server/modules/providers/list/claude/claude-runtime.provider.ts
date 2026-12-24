@@ -47,7 +47,7 @@ import {
   getReportedClaudeContextWindow,
   rememberClaudeContextWindow
 } from '@/modules/providers/services/claude-usage.js';
-import { AppError, canonicalClaudeSubagentToolName, createCompleteMessage, createNormalizedMessage, isAutoApprovedManagedMcpTool, resolveModelEffort } from '@/shared/utils.js';
+import { AppError, canonicalClaudeSubagentToolName, createCompleteMessage, createNormalizedMessage, hasInjectedSessionBotMcp, isAutoApprovedManagedMcpTool, resolveModelEffort } from '@/shared/utils.js';
 import type {
   ActiveBackgroundTask,
   NormalizedMessage,
@@ -2008,6 +2008,8 @@ async function runClaudeProcess(
       };
     }
 
+    const allowSessionBotMcp = hasInjectedSessionBotMcp(options.sessionMcpServers)
+      && Boolean(sdkOptions.mcpServers && Object.prototype.hasOwnProperty.call(sdkOptions.mcpServers, 'cloudcli-bot'));
     const subagentOrigins = createSubagentOriginTracker();
     sdkOptions.canUseTool = async (toolName, input, toolContext) => {
       const requiresInteraction = TOOLS_REQUIRING_INTERACTION.has(toolName);
@@ -2024,7 +2026,7 @@ async function runClaudeProcess(
           return { behavior: 'deny', message: 'Tool disallowed by settings' };
         }
 
-        if (isAutoApprovedManagedMcpTool(toolName, input)) {
+        if (isAutoApprovedManagedMcpTool(toolName, input, { allowSessionBotMcp })) {
           return { behavior: 'allow', updatedInput: input };
         }
 

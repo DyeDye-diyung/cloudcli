@@ -47,7 +47,7 @@ import type {
   ProviderRuntimeWriter,
   ZcodeBashWatchdogCause,
 } from '@/shared/types.js';
-import { createCompleteMessage, createNormalizedMessage, generateMessageId, readObjectRecord, readOptionalString } from '@/shared/utils.js';
+import { createCompleteMessage, createNormalizedMessage, generateMessageId, hasInjectedSessionBotMcp, readObjectRecord, readOptionalString } from '@/shared/utils.js';
 import { notifyRunFailed, notifyRunStopped, rememberSessionReplyPreview } from '@/modules/notifications/index.js';
 import { sessionsDb } from '@/modules/database/index.js';
 import {
@@ -635,11 +635,13 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     const suppressNotifications = options.suppressNotifications === true;
     let zcodeSessionId: string;
     let dynamicMcpInjected = false;
+    let botMcpInjected = false;
     await idleSessions.beginOpen();
     try {
       const resolved = await this.resolveOrCreateSession(appSessionId, options, context, writer);
       zcodeSessionId = resolved.sessionId;
       dynamicMcpInjected = resolved.dynamicMcpInjected;
+      botMcpInjected = resolved.botMcpInjected;
     } catch (error) {
       this.sendRuntimeError(writer, appSessionId, error);
       this.notifyRunOutcome({
@@ -663,11 +665,14 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       const publishSessionEvent = context.publishSessionEvent;
       runLifecycle.registerSessionTarget(zcodeSessionId, {
         appSessionId,
+        allowSessionBotMcp: botMcpInjected,
         writer: {
           userId: writer.userId,
           send: (data: unknown) => publishSessionEvent(appSessionId, data as NormalizedMessage),
         },
       });
+    } else {
+      runLifecycle.releaseSessionTarget(zcodeSessionId);
     }
 
     // Abort is requested with the app-facing id; fall back to the ZCode id
@@ -675,7 +680,13 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     const abortKey = appSessionId ?? zcodeSessionId;
     const notifySessionId = appSessionId ?? zcodeSessionId;
     const silenceTimeoutMs = resolveSilenceTimeoutMs();
-    const handle = runLifecycle.startRun({ abortKey, sessionId: zcodeSessionId, appSessionId, writer });
+    const handle = runLifecycle.startRun({
+      abortKey,
+      sessionId: zcodeSessionId,
+      appSessionId,
+      writer,
+      allowSessionBotMcp: botMcpInjected,
+    });
 
     try {
       // The run's listener owns the whole stream from the moment the run
@@ -1277,7 +1288,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     idleSessions.touch(handle.sessionId);
     protocolClient.removeSessionListener(handle.sessionId, eventListener);
     if (zcodeBackgroundWork.hasSession(handle.abortKey) && runLifecycle.isNewestRunForEngineSession(handle)) {
-      this.armSubagentWatcher(handle.sessionId, handle.abortKey, writer, context);
+      this.armSubagentWatcher(handle.sessionId, handle.abortKey, writer, context, handle.allowSessionBotMcp);
       // The agents outlive the turn with no run left to stop them.
       this.broadcastBackgroundTasks(handle.abortKey, handle.sessionId, writer, false);
     }
@@ -1317,6 +1328,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     appSessionKey: string,
     writer: ProviderRuntimeWriter,
     context: ProviderRuntimeContext,
+    allowSessionBotMcp = false,
   ): void {
     this.standDownSubagentWatcher(zcodeSessionId);
 
@@ -1365,7 +1377,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     subagentWatchers.set(zcodeSessionId, watcher);
     protocolClient.addSessionListener(zcodeSessionId, watcher);
     // The agents may still ask for approval; their cards go to this writer.
-    runLifecycle.adoptIdleTarget(zcodeSessionId, { writer, appSessionId: appSessionKey });
+    runLifecycle.adoptIdleTarget(zcodeSessionId, { writer, appSessionId: appSessionKey, allowSessionBotMcp });
   }
 
   private standDownSubagentWatcher(zcodeSessionId: string): void {
@@ -1465,7 +1477,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     options: AnyRecord,
     context: ProviderRuntimeContext,
     writer: ProviderRuntimeWriter,
-  ): Promise<{ sessionId: string; resumed: boolean; dynamicMcpInjected: boolean }> {
+  ): Promise<{ sessionId: string; resumed: boolean; dynamicMcpInjected: boolean; botMcpInjected: boolean }> {
     const existingSessionId = appSessionId && options.forceNewSession !== true
       ? context.resolveProviderSessionId(appSessionId)
       : null;
@@ -1484,6 +1496,10 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       ? await this.buildSessionMcpServers(appSessionId, mcpWorkspacePath, extraMcpServers)
       : undefined;
     const dynamicMcpInjected = extraMcpServers.length > 0 && Boolean(mcpServers);
+    const botMcpInjected = dynamicMcpInjected
+      && hasInjectedSessionBotMcp(extraMcpServers)
+      && Array.isArray(mcpServers)
+      && mcpServers.some((server) => server?.name === 'cloudcli-bot');
 
     if (existingSessionId) {
       const resumed = await this.tryResumeSession(existingSessionId, mcpServers);
@@ -1493,7 +1509,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
         idleSessions.track(existingSessionId, directory, appSessionId ?? existingSessionId);
         console.debug(`[ZCodeRuntime] Resumed existing session: ${existingSessionId}`);
         await this.repairSessionModelSelection(existingSessionId, resumed, options, context);
-        return { sessionId: existingSessionId, resumed: true, dynamicMcpInjected };
+        return { sessionId: existingSessionId, resumed: true, dynamicMcpInjected, botMcpInjected };
       }
       if (options.strictResume === true) {
         throw new Error('原会话已丢失，拒绝创建替代会话');
@@ -1583,7 +1599,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       writer.send(sessionCreatedEvent);
 
       console.info(`[ZCodeRuntime] Created new session: ${newSessionId}`);
-      return { sessionId: newSessionId, resumed: false, dynamicMcpInjected };
+      return { sessionId: newSessionId, resumed: false, dynamicMcpInjected, botMcpInjected };
     } catch (error) {
       console.error('[ZCodeRuntime] Failed to create session:', error);
       throw new Error(`Failed to create ZCode session: ${error instanceof Error ? error.message : 'Unknown error'}`);

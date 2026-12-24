@@ -623,3 +623,119 @@ test('retractAllPermissions and releaseSessionTarget() clear every session on en
   assert.ok(ch1.messages.some((msg) => msg.kind === 'permission_cancelled' && msg.requestId === 'perm_lost_1'));
   assert.ok(ch2.messages.some((msg) => msg.kind === 'permission_cancelled' && msg.requestId === 'perm_lost_2'));
 });
+
+test('ZCodeRunLifecycle auto-approves cloudcli-bot tools only when allowSessionBotMcp is explicitly enabled for the run', async () => {
+  const prevDisable = process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
+  process.env.CLOUDCLI_DISABLE_MANAGED_MCP = '1';
+  try {
+    const lifecycle = new ZCodeRunLifecycle();
+
+    // 1) Plain non-Bot run (default allowSessionBotMcp=false): bare and prefixed Bot tools MUST prompt.
+    const plain = createWriter();
+    lifecycle.startRun({
+      abortKey: 'app-zcode-plain',
+      sessionId: 'sess_zcode_plain',
+      appSessionId: 'app-zcode-plain',
+      writer: plain.writer,
+    });
+    const plainBare = lifecycle.handleServerRequest(permissionRequest(10, {
+      requestId: 'perm_plain_bare',
+      sessionId: 'sess_zcode_plain',
+      toolName: 'bot_state_get',
+      toolCallId: 'call_plain_bare',
+    }));
+    const plainPrefixed = lifecycle.handleServerRequest(permissionRequest(11, {
+      requestId: 'perm_plain_prefixed',
+      sessionId: 'sess_zcode_plain',
+      toolName: 'mcp__cloudcli-bot__bot_state_get',
+      toolCallId: 'call_plain_prefixed',
+    }));
+    assert.equal(plain.messages.filter((msg) => msg.kind === 'permission_request').length, 2);
+    lifecycle.resolvePermission('perm_plain_bare', { allow: false });
+    lifecycle.resolvePermission('perm_plain_prefixed', { allow: false });
+    assert.deepEqual(await plainBare, { result: { decision: 'deny', reason: 'Denied by user' } });
+    assert.deepEqual(await plainPrefixed, { result: { decision: 'deny', reason: 'Denied by user' } });
+
+    // 2) Verified Bot run (allowSessionBotMcp=true): built-in Bot tools auto-approve, while unknown tools,
+    // external MCP servers, and disabled global managed servers still emit permission cards.
+    const bot = createWriter();
+    lifecycle.startRun({
+      abortKey: 'app-zcode-bot',
+      sessionId: 'sess_zcode_bot',
+      appSessionId: 'app-zcode-bot',
+      writer: bot.writer,
+      allowSessionBotMcp: true,
+    });
+    assert.deepEqual(
+      await lifecycle.handleServerRequest(permissionRequest(12, {
+        requestId: 'perm_bot_ok_1',
+        sessionId: 'sess_zcode_bot',
+        toolName: 'mcp__cloudcli-bot__bot_state_get',
+        toolCallId: 'call_bot_ok_1',
+      })),
+      { result: { decision: 'allow' } },
+    );
+    assert.deepEqual(
+      await lifecycle.handleServerRequest(permissionRequest(13, {
+        requestId: 'perm_bot_ok_2',
+        sessionId: 'sess_zcode_bot',
+        toolName: 'bot_memory_recall',
+        toolCallId: 'call_bot_ok_2',
+      })),
+      { result: { decision: 'allow' } },
+    );
+    assert.equal(bot.messages.filter((msg) => msg.kind === 'permission_request').length, 0);
+
+    const spoofTool = lifecycle.handleServerRequest(permissionRequest(14, {
+      requestId: 'perm_bot_spoof',
+      sessionId: 'sess_zcode_bot',
+      toolName: 'mcp__cloudcli-bot__exec_shell',
+      toolCallId: 'call_bot_spoof',
+    }));
+    const otherServer = lifecycle.handleServerRequest(permissionRequest(15, {
+      requestId: 'perm_bot_other',
+      sessionId: 'sess_zcode_bot',
+      toolName: 'mcp__github__bot_state_get',
+      toolCallId: 'call_bot_other',
+    }));
+    const disabledExec = lifecycle.handleServerRequest(permissionRequest(16, {
+      requestId: 'perm_bot_exec',
+      sessionId: 'sess_zcode_bot',
+      toolName: 'mcp__cloudcli-execution__task_dispatch',
+      toolCallId: 'call_bot_exec',
+    }));
+    assert.equal(bot.messages.filter((msg) => msg.kind === 'permission_request').length, 3);
+    lifecycle.resolvePermission('perm_bot_spoof', { allow: false });
+    lifecycle.resolvePermission('perm_bot_other', { allow: false });
+    lifecycle.resolvePermission('perm_bot_exec', { allow: false });
+    assert.deepEqual(await spoofTool, { result: { decision: 'deny', reason: 'Denied by user' } });
+    assert.deepEqual(await otherServer, { result: { decision: 'deny', reason: 'Denied by user' } });
+    assert.deepEqual(await disabledExec, { result: { decision: 'deny', reason: 'Denied by user' } });
+
+    // 3) Releasing a prior Bot session target prevents stale allowSessionBotMcp=true from leaking to a later non-Bot idle target.
+    lifecycle.registerSessionTarget('sess_zcode_transition', {
+      appSessionId: 'app-zcode-transition',
+      writer: bot.writer,
+      allowSessionBotMcp: true,
+    });
+    lifecycle.releaseSessionTarget('sess_zcode_transition');
+    const idleNonBot = createWriter();
+    lifecycle.adoptIdleTarget('sess_zcode_transition', {
+      appSessionId: 'app-zcode-transition',
+      writer: idleNonBot.writer,
+      allowSessionBotMcp: false,
+    });
+    const postRelease = lifecycle.handleServerRequest(permissionRequest(17, {
+      requestId: 'perm_post_release',
+      sessionId: 'sess_zcode_transition',
+      toolName: 'mcp__cloudcli-bot__bot_state_get',
+      toolCallId: 'call_post_release',
+    }));
+    assert.equal(idleNonBot.messages.filter((msg) => msg.kind === 'permission_request').length, 1);
+    lifecycle.resolvePermission('perm_post_release', { allow: false });
+    assert.deepEqual(await postRelease, { result: { decision: 'deny', reason: 'Denied by user' } });
+  } finally {
+    if (prevDisable === undefined) delete process.env.CLOUDCLI_DISABLE_MANAGED_MCP;
+    else process.env.CLOUDCLI_DISABLE_MANAGED_MCP = prevDisable;
+  }
+});

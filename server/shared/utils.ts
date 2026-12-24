@@ -43,6 +43,7 @@ import type {
   ProviderQuotaResetCredit,
   ProviderSkillSource,
   QueuedChatMessage,
+  SessionDynamicMcpServer,
   SubagentActivity,
   WorkspacePathValidationResult,
 } from './types.js';
@@ -3277,7 +3278,14 @@ export function resolveStableNodeExecPath(
 
 //----------------- MCP TOOL RESULT NORMALIZATION ------------
 /**
- * Built-in managed MCP tool names that some engines report without the
+ * Server-managed per-session Bot MCP server name.
+ * Auto-approval requires the provider runtime to explicitly confirm that this
+ * turn injected a server-constructed `cloudcli-bot` bridge entry.
+ */
+const BOT_MCP_SERVER_NAME = 'cloudcli-bot';
+
+/**
+ * Built-in managed Bot MCP tool names that some engines report without the
  * `mcp__<server>__` prefix.
  */
 const MANAGED_MCP_TOOL_NAMES = new Set([
@@ -3305,14 +3313,68 @@ const AUTO_APPROVED_GLOBAL_MANAGED_MCP_SERVERS = new Set([
   'cloudcli-scheduled-tasks',
 ]);
 
-function isAutoApprovedManagedServerName(serverName: string): boolean {
-  if (serverName === 'cloudcli-bot') {
-    return true;
-  }
+/**
+ * Trusted server-side context evaluated by `isAutoApprovedManagedMcpTool`.
+ */
+export type AutoApprovedManagedMcpContext = {
+  /**
+   * Must be `true` ONLY when the provider runtime verified that the host
+   * injected a valid per-session `cloudcli-bot` bridge for the active turn.
+   * Defaults to `false` (fail-closed) so non-Bot sessions never auto-approve
+   * tools solely because their names or server names match `cloudcli-bot`.
+   */
+  allowSessionBotMcp?: boolean;
+};
+
+/**
+ * Returns true when a single dynamic MCP entry is a server-constructed
+ * per-session `cloudcli-bot` stdio bridge carrying an opaque Bearer token.
+ *
+ * Consumers: Antigravity, Claude, Codex, and ZCode runtimes, plus unit tests.
+ */
+export function isManagedSessionBotMcpServer(
+  server: SessionDynamicMcpServer | null | undefined,
+): boolean {
+  return Boolean(
+    server
+    && server.type === 'stdio'
+    && server.name?.trim() === BOT_MCP_SERVER_NAME
+    && typeof server.env?.CLOUDCLI_BOT_MCP_TOKEN === 'string'
+    && server.env.CLOUDCLI_BOT_MCP_TOKEN.trim().length > 0
+  );
+}
+
+/**
+ * Returns true when a turn's server-injected `sessionMcpServers` list includes
+ * a legitimate per-session `cloudcli-bot` bridge entry.
+ *
+ * Consumers: Antigravity, Claude, and ZCode runtimes, plus unit tests.
+ */
+export function hasInjectedSessionBotMcp(
+  servers: readonly SessionDynamicMcpServer[] | undefined,
+): boolean {
+  return Array.isArray(servers) && servers.some((server) => isManagedSessionBotMcpServer(server));
+}
+
+function isAutoApprovedGlobalManagedServerName(serverName: string): boolean {
   if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
     return false;
   }
   return AUTO_APPROVED_GLOBAL_MANAGED_MCP_SERVERS.has(serverName);
+}
+
+function isAutoApprovedManagedServerTool(
+  serverName: string,
+  nestedToolName: string | null,
+  allowSessionBotMcp: boolean,
+): boolean {
+  if (serverName === BOT_MCP_SERVER_NAME) {
+    if (!allowSessionBotMcp) {
+      return false;
+    }
+    return Boolean(nestedToolName && MANAGED_MCP_TOOL_NAMES.has(nestedToolName));
+  }
+  return isAutoApprovedGlobalManagedServerName(serverName);
 }
 
 /**
@@ -3331,8 +3393,14 @@ export function isMcpToolName(toolName: string | null | undefined): boolean {
  * servers (`cloudcli-bot`, `cloudcli-execution`, `cloudcli-scheduled-tasks`).
  * Those servers enforce their own server-side auth and isolation boundaries,
  * so provider runtimes auto-approve their calls instead of prompting the user.
- * When `CLOUDCLI_DISABLE_MANAGED_MCP=1`, only session-scoped `cloudcli-bot`
- * remains auto-approved so unmanaged global configs are never auto-approved.
+ *
+ * Security invariants:
+ * - `cloudcli-bot` (prefixed, `call_mcp_tool`, or bare built-in Bot tool names)
+ *   is auto-approved ONLY when `context.allowSessionBotMcp === true` (proving
+ *   the host actually injected the per-session Bot bridge for this turn) AND
+ *   the targeted tool belongs to the built-in Bot tool set.
+ * - When `CLOUDCLI_DISABLE_MANAGED_MCP=1`, global managed servers
+ *   (`cloudcli-execution`, `cloudcli-scheduled-tasks`) are never auto-approved.
  *
  * Consumers: Antigravity, Claude, and ZCode runtime permission bridges, plus
  * unit tests.
@@ -3340,6 +3408,7 @@ export function isMcpToolName(toolName: string | null | undefined): boolean {
 export function isAutoApprovedManagedMcpTool(
   toolName: string | null | undefined,
   input?: unknown,
+  context?: AutoApprovedManagedMcpContext,
 ): boolean {
   if (typeof toolName !== 'string') {
     return false;
@@ -3348,12 +3417,18 @@ export function isAutoApprovedManagedMcpTool(
   if (!trimmed) {
     return false;
   }
+  const allowSessionBotMcp = context?.allowSessionBotMcp === true;
+
   if (MANAGED_MCP_TOOL_NAMES.has(trimmed)) {
-    return true;
+    return allowSessionBotMcp;
   }
   if (trimmed.startsWith('mcp__')) {
-    const serverName = trimmed.split('__')[1];
-    return Boolean(serverName && isAutoApprovedManagedServerName(serverName));
+    const parts = trimmed.split('__');
+    const serverName = parts[1]?.trim() ?? '';
+    const nestedToolName = parts.length >= 3 ? parts.slice(2).join('__').trim() : null;
+    return Boolean(
+      serverName && isAutoApprovedManagedServerTool(serverName, nestedToolName, allowSessionBotMcp),
+    );
   }
   if (trimmed === 'call_mcp_tool' && input && typeof input === 'object' && !Array.isArray(input)) {
     const record = input as Record<string, unknown>;
@@ -3362,7 +3437,14 @@ export function isAutoApprovedManagedMcpTool(
       : typeof record.serverName === 'string'
         ? record.serverName.trim()
         : '';
-    return Boolean(serverName && isAutoApprovedManagedServerName(serverName));
+    const nestedToolName = typeof record.ToolName === 'string'
+      ? record.ToolName.trim()
+      : typeof record.toolName === 'string'
+        ? record.toolName.trim()
+        : null;
+    return Boolean(
+      serverName && isAutoApprovedManagedServerTool(serverName, nestedToolName, allowSessionBotMcp),
+    );
   }
   return false;
 }

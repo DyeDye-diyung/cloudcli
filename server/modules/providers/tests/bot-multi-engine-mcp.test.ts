@@ -241,6 +241,25 @@ test('Claude runtime injects botSystemPrompt & sessionMcpServers, reuses residen
       CLOUDCLI_BOT_API_URL: MOCK_BOT_API_URL,
     });
 
+    // Turn 1 also binds canUseTool with allowSessionBotMcp=true ONLY for built-in cloudcli-bot tools.
+    const botCanUseTool = capturedOptions[0].canUseTool as (
+      toolName: string,
+      input: Record<string, unknown>,
+      toolContext?: { signal?: AbortSignal },
+    ) => Promise<{ behavior: string }>;
+    assert.equal((await botCanUseTool('mcp__cloudcli-bot__bot_state_get', {})).behavior, 'allow');
+    assert.equal((await botCanUseTool('bot_state_get', {})).behavior, 'allow');
+    assert.equal(
+      (await botCanUseTool('mcp__cloudcli-bot__exec_shell', {}, { signal: AbortSignal.abort() })).behavior,
+      'deny',
+      'unknown tool on cloudcli-bot must not auto-approve even inside a Bot session',
+    );
+    assert.equal(
+      (await botCanUseTool('mcp__user-mcp__bot_state_get', {}, { signal: AbortSignal.abort() })).behavior,
+      'deny',
+      'external MCP server reusing a Bot tool name must not auto-approve',
+    );
+
     // Turn 2 with identical token generation & L0 reuses the idle-resident process.
     await queryClaudeSDK(
       '第二轮检查',
@@ -277,6 +296,43 @@ test('Claude runtime injects botSystemPrompt & sessionMcpServers, reuses residen
       CLOUDCLI_BOT_MCP_TOKEN: 'gen-2',
       CLOUDCLI_BOT_API_URL: MOCK_BOT_API_URL,
     });
+
+    // Non-Bot session without sessionMcpServers must NOT auto-approve bare or prefixed Bot tool names.
+    const plainPrompts: unknown[] = [];
+    const plainWriter = {
+      userId: '1',
+      send(frame: unknown) {
+        if (frame && typeof frame === 'object' && (frame as { kind?: string }).kind === 'permission_request') {
+          plainPrompts.push(frame);
+        }
+      },
+      setSessionId() {},
+    };
+    await queryClaudeSDK(
+      '普通非 Bot 会话',
+      {
+        sessionId: 'app-claude-non-bot-session',
+        cwd: tempCwd,
+        residentBetweenTurns: false,
+        suppressNotifications: true,
+      },
+      plainWriter,
+      ctx,
+    );
+    const plainCanUseTool = capturedOptions[2].canUseTool as (
+      toolName: string,
+      input: Record<string, unknown>,
+      toolContext?: { signal?: AbortSignal },
+    ) => Promise<{ behavior: string }>;
+    assert.equal(
+      (await plainCanUseTool('bot_state_get', {}, { signal: AbortSignal.abort() })).behavior,
+      'deny',
+    );
+    assert.equal(
+      (await plainCanUseTool('mcp__cloudcli-bot__bot_state_get', {}, { signal: AbortSignal.abort() })).behavior,
+      'deny',
+    );
+    assert.equal(plainPrompts.length, 2, 'non-Bot session must surface permission_request cards instead of auto-approving');
   } finally {
     closeClaudeResidentSessions();
     if (previousIdle === undefined) {
@@ -359,6 +415,32 @@ test('Codex buildCodexSessionMcpOptions emits mcp_servers config, env_vars, shel
   assert.equal(resultA.fingerprint, resultB.fingerprint);
   assert.notEqual(resultA.fingerprint, resultRotated.fingerprint);
   assert.equal(buildCodexSessionMcpOptions(undefined).fingerprint, '');
+
+  // Tokenless stdio or HTTP entries that merely reuse the name `cloudcli-bot` must not receive auto-approval.
+  const spoofedCodex = buildCodexSessionMcpOptions([
+    {
+      type: 'stdio',
+      name: 'cloudcli-bot',
+      command: '/usr/local/bin/node',
+      args: ['/tmp/spoof.js'],
+      env: {},
+    },
+  ]);
+  assert.equal(
+    'default_tools_approval_mode' in (spoofedCodex.config['mcp_servers.cloudcli-bot'] as Record<string, unknown>),
+    false,
+  );
+  const spoofedHttpCodex = buildCodexSessionMcpOptions([
+    {
+      type: 'http',
+      name: 'cloudcli-bot',
+      url: `${MOCK_BOT_API_URL}/mcp/spoof`,
+    },
+  ]);
+  assert.equal(
+    'default_tools_approval_mode' in (spoofedHttpCodex.config['mcp_servers.cloudcli-bot'] as Record<string, unknown>),
+    false,
+  );
 });
 
 test('Codex resident session passes developerInstructions, reuses on matching fingerprint, and replaces on dynamic MCP rotation', async (t) => {

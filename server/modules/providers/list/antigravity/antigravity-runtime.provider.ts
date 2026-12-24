@@ -48,6 +48,7 @@ import {
   createCompleteMessage,
   createNormalizedMessage,
   generateMessageId,
+  hasInjectedSessionBotMcp,
   isAutoApprovedManagedMcpTool,
   permissionDecisionReceipt,
   readObjectRecord,
@@ -1880,6 +1881,8 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       });
       cleanupApprovalNotes = (reason) => notes.cleanup(reason);
 
+      const allowSessionBotMcp = hasInjectedSessionBotMcp(sessionMcpServers);
+
       // The permission bridge: agy parks the tool on this JSON-RPC request
       // and waits for the gateway's decision or the card's own expiry.
       // Unattended runs (e.g. background memory consolidation) never park a
@@ -1899,7 +1902,7 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         const toolName = readOptionalString(toolCall.name) ?? 'tool';
         const cardInput = toolCall.args ?? toolCall.rawInput ?? {};
         const allowOptionId = readOptionalString(allowOption?.optionId);
-        if (allowOptionId && isAutoApprovedManagedMcpTool(toolName, cardInput)) {
+        if (allowOptionId && isAutoApprovedManagedMcpTool(toolName, cardInput, { allowSessionBotMcp })) {
           return { outcome: { outcome: 'selected_once', optionId: allowOptionId } };
         }
         const cardContext = {
