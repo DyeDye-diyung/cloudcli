@@ -3,7 +3,7 @@
  *
  * One resident `agy acp` process per antigravity session, kept alive across
  * turns so the engine can push question/permission requests and background
- * task completions while no turn is in flight (docs/design/agyACP运行时.md).
+ * task completions while no turn is in flight (docs/archive/agyACP运行时_2026-12-22.md).
  *
  * Processes spawn against the user's own Antigravity data directory
  * (`~/.gemini/antigravity-cli`), so conversations stay resumable from the
@@ -23,10 +23,11 @@
  * @module antigravity-acp-session-manager
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
+import type { SessionDynamicMcpServer } from '@/shared/types.js';
 import { readObjectRecord, readOptionalString, sanitizeLeafDirectoryName } from '@/shared/utils.js';
 
 import { getAntigravityAcpDataRoot, getAntigravityDataRoot } from './antigravity-data-root.js';
@@ -144,7 +145,73 @@ type AcpAcquireOptions = {
   strictResume?: boolean;
   /** True when server-recorded turn provenance confirmed unrestricted mode for strict resume. */
   strictVerifiedUnrestricted?: boolean;
+  /** Per-session dynamic MCP servers injected into ACP `session/new` and `session/load`. */
+  sessionMcpServers?: SessionDynamicMcpServer[];
 };
+
+/**
+ * Serializes server-injected per-session dynamic MCP servers into Antigravity
+ * ACP's `mcpServers` array format (coexists with `~/.gemini/config/mcp_config.json`)
+ * and returns a hashed fingerprint for resident process reuse checks.
+ *
+ * Consumed by `AntigravityAcpSessionManager.acquire` and ACP session-manager tests.
+ */
+export function buildAntigravitySessionMcpPayload(
+  extraServers: readonly SessionDynamicMcpServer[] | undefined,
+): {
+  mcpServers: Array<Record<string, unknown>>;
+  fingerprint: string;
+} {
+  const mcpServers: Array<Record<string, unknown>> = [];
+  const canonicalEntries: Array<Record<string, unknown>> = [];
+
+  if (Array.isArray(extraServers)) {
+    for (const extra of extraServers) {
+      const name = extra?.name?.trim();
+      if (!name) {
+        continue;
+      }
+      if (extra.type === 'stdio') {
+        const sortedEnv = Object.entries(extra.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
+        mcpServers.push({
+          name,
+          command: extra.command,
+          args: [...extra.args],
+          ...(extra.cwd ? { cwd: extra.cwd } : {}),
+          env: sortedEnv.map(([envName, value]) => ({ name: envName, value })),
+        });
+        canonicalEntries.push({
+          type: 'stdio',
+          name,
+          command: extra.command,
+          args: [...extra.args],
+          cwd: extra.cwd ?? null,
+          env: sortedEnv,
+        });
+      } else if (extra.type === 'http') {
+        const sortedHeaders = Object.entries(extra.headers ?? {}).sort(([a], [b]) => a.localeCompare(b));
+        mcpServers.push({
+          type: 'http',
+          name,
+          url: extra.url,
+          headers: sortedHeaders.map(([headerName, value]) => ({ name: headerName, value })),
+        });
+        canonicalEntries.push({
+          type: 'http',
+          name,
+          url: extra.url,
+          headers: sortedHeaders,
+        });
+      }
+    }
+  }
+
+  const fingerprint = canonicalEntries.length === 0
+    ? ''
+    : createHash('sha256').update(JSON.stringify(canonicalEntries)).digest('hex');
+
+  return { mcpServers, fingerprint };
+}
 
 type AcpManagerEvents = {
   onSessionExit: (appSessionId: string, info: { code: number | null; signal: NodeJS.Signals | null }, client: AntigravityAcpClient) => void;
@@ -173,6 +240,7 @@ type ManagedSession = {
   client: AntigravityAcpClient;
   cwd: string;
   skipPermissions: boolean;
+  dynamicMcpFingerprint: string;
   handle?: AcpSessionHandle;
   busy: boolean;
   backgroundCommands: Set<string>;
@@ -213,9 +281,12 @@ export class AntigravityAcpSessionManager {
     if (requireSandbox && skipPermissions && !authorizedUnrestricted) {
       throw new Error('Antigravity bypass permissions is disabled on this instance.');
     }
+    const { mcpServers, fingerprint: dynamicMcpFingerprint } = buildAntigravitySessionMcpPayload(options.sessionMcpServers);
     const resumeId = existing?.handle?.sessionId ?? options.resumeProviderSessionId;
     if (existing && !existing.client.isClosed()) {
-      const matching = existing.cwd === options.cwd && existing.skipPermissions === skipPermissions;
+      const matching = existing.cwd === options.cwd
+        && existing.skipPermissions === skipPermissions
+        && existing.dynamicMcpFingerprint === dynamicMcpFingerprint;
 
       if (this.events.hasPendingCards?.(appSessionId)) {
         throw new Error('Antigravity is waiting for a pending card. Answer it before sending another message.');
@@ -262,7 +333,7 @@ export class AntigravityAcpSessionManager {
         },
         onDiagnostic: (line) => console.debug(`[AntigravityAcp] ${line}`),
       });
-      const session: ManagedSession = { client, cwd: options.cwd, skipPermissions, busy: true, backgroundCommands: new Set(), lastUsedAt: Date.now() };
+      const session: ManagedSession = { client, cwd: options.cwd, skipPermissions, dynamicMcpFingerprint, busy: true, backgroundCommands: new Set(), lastUsedAt: Date.now() };
       this.sessions.set(appSessionId, session);
       void client.whenExit().then((info) => {
         if (this.sessions.get(appSessionId) !== session) return;
@@ -277,7 +348,7 @@ export class AntigravityAcpSessionManager {
         protocolVersion: 1,
         clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
       });
-      const workspace = { cwd: options.cwd, mcpServers: [] };
+      const workspace = { cwd: options.cwd, mcpServers };
       const payload = readObjectRecord(resumeId
         ? await client.request('session/load', { ...workspace, sessionId: resumeId })
         : await client.request('session/new', workspace));

@@ -1,7 +1,8 @@
 export { sessionSynchronizerService } from './services/session-synchronizer.service.js';
 // sessionsService: used by Projects (to clean up provider storage during project force-delete)
 // and Routes/Websocket to manage session state.
-export { sessionsService } from './services/sessions.service.js';
+export { sessionsService, setSessionInvalidationHook } from './services/sessions.service.js';
+export type { SessionInvalidationHook } from './services/sessions.service.js';
 export { providerSkillsService } from './services/skills.service.js';
 export { providerMcpService } from './services/mcp.service.js';
 export { providerRuntimeService } from './services/provider-runtime.service.js';
@@ -20,6 +21,17 @@ export {
   sideQuestionsService,
   MAX_CONCURRENT_SIDE_QUESTIONS_PER_SESSION,
 } from './services/side-questions.service.js';
+
+// runEphemeralAgentPrompt: tool-less single-turn structured prompt runner across
+// Coordinator engines (Codex auxiliary thread, Claude ephemeral SDK, ZCode/Antigravity one-shot)
+// consumed by background Bot auto-consolidation.
+export { runEphemeralAgentPrompt } from './services/ephemeral-structured-prompt.service.js';
+export type {
+  EphemeralAgentPromptDependencies,
+  EphemeralAgentPromptMode,
+  EphemeralAgentPromptRequest,
+  EphemeralAgentPromptResult,
+} from './services/ephemeral-structured-prompt.service.js';
 
 // executeCodexSandboxCommand: the task-continuations worker uses Codex's
 // independent command/exec endpoint while keeping the original sandbox.

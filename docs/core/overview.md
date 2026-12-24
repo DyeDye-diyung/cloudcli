@@ -1,6 +1,6 @@
 # 系统全景（Overview）
 
-> 基准：2.35.0 / 2026-12-20
+> 基准：c2150c2e / 2026-12-23
 
 > **核心文档**：本文描述整个系统的进程拓扑、目录地图、数据分布与部署方式。
 > 改动 `server/index.ts`、数据库 schema、构建产物结构或部署方式时**必须同步更新本文**。
@@ -36,6 +36,7 @@ flowchart LR
 - 端口：`SERVER_PORT` 默认 **3001**，`HOST` 默认 `0.0.0.0`；开发模式 Vite 跑 5173 并把 API 代理到 3001（`vite.config.js`）。`SERVER_PORT=0` 合法：由 OS 分配空闲端口，实际端口以监听回调打印的 `Server listening on bound port <n>` 为准（spawn 真实服务器的测试用它消除端口竞争）。认证是多凭证的（users 表），但业务数据模型是单用户的——projects/sessions 等表没有 user 归属，WS 广播（如 `session_upserted`）按连接全体发送、不按用户过滤。
 - HTTP 连接配置：`server/http-timeouts.ts` 在监听前配置 origin 的连接空闲时间；默认覆盖常见代理的默认空闲池时间，但自定义代理仍需保证其空闲池先于 origin 过期。`HTTP_KEEP_ALIVE_TIMEOUT_MS` 可覆盖默认值，单位为毫秒，必须是 Node 定时器范围内的正整数；非法配置使启动失败。请求头接收超时保持大于连接空闲超时。默认值与校验范围以实现为准，PM2 实例的覆盖值写在 `~/.pm2/ecosystem.config.cjs`。
 - **统一的错误响应**：`server/error-response.ts` 把落到全局错误中间件的异常翻成 HTTP 状态与 JSON 体。应用自己抛的 `AppError` 保留自己的状态、code 与 details；请求体本身不合法（body-parser 拒收的坏 JSON、超限的体、被中断的请求）保留它给出的 4xx，不再一律报成 500——手写请求里 Windows 路径的反斜杠没转义，读起来是客户端写错了，不是服务器故障。其余异常一律通用 500，原始消息不进响应体，只进服务端日志。
+- **单实例数据库运行时锁**（`server/bootstrap-runtime-lock.ts` → `server/modules/database/runtime-lock.ts`）：`server/index.ts` 在 `load-env.ts` 之后、任何业务模块（含认证中间件）打开 SQLite 之前，按 `DATABASE_PATH` 原子抢占 `<dbPath>.runtime.lock`（临时文件 + `linkSync`，不支持硬链的文件系统回落 `wx`，记录 `{ pid, token, port, appRoot, startedAt }`；内存库跳过）。锁指向存活进程或文件无法解析时按 fail-closed 报错退出并提示使用独立 `DATABASE_PATH`，死进程遗留的陈旧锁通过 `.reclaim.lock` 串行回收；停机与进程 `exit` 时先关库再校验 PID 与令牌归属后释放。
 - 启动标记：`~/.cloudcli/local-server.json`（host/port/pid/appRoot），用于 CLI 与健康检查定位实例。
 - 异步任务入口只在本次 Codex 运行配置 stdio MCP；宿主凭可信运行上下文登记任务，再以独立 app-server `command/exec` 按原沙箱执行。敏感运行凭证只进 MCP 子进程环境，并从命令环境排除。管理 CLI 使用用户 JWT 调用认证接口。
 
@@ -54,8 +55,9 @@ server/
     database/              better-sqlite3 连接、schema、migrations 与 repositories
     assets/                聊天上传资产（~/.cloudcli/assets）的上传与读取
     agent/                 无头 Agent API（API key / 平台模式鉴权）；回合生命周期端点：abort、状态查询、按 `sessionId` 单独续聊、`wait:false` 异步提交与结果查询（`agent.routes.ts`）
+    bots/                  项目级多实例 Bot 服务（L0/L1 校验、归档/删除级联、项目归档/强删生命周期钩子）与崩溃一致账本/FTS5 记忆内核
     execution/             统一任务执行与多代理编排内核（SQLite 五表、全局并发队列、工作树与受控合并、非抢断回调发件箱、MCP + REST API）
-    notifications/         Web Push（VAPID）+ 桌面通知 WS + 出站 Webhook（用户配置 URL + 签名密钥，密钥仅创建时展示；只发 run 生命周期事件，接收方按事件 id 去重）
+    notifications/         Web Push（VAPID）+ 桌面通知 WS + 出站 Webhook（用户配置 URL + 签名密钥，密钥仅创建时展示；只发 run 生命周期事件，接收方按事件 id 去重；主动停止 `aborted` 不推 Web Push/桌面通知，权限推送正文改用短操作摘要）
     plugins/               插件注册表、插件子进程、WS 代理
     scheduled-messages/    定时消息与排队消息（调度器 → 无附着 chat turn）
     scheduled-jobs/        定时任务（cron 循环或 run_at 仅一次 + 运行历史；reuse/new 两种会话模式，reuse 可设 rotate_after_days 到龄换新会话并归档旧会话；永不打断在跑回合）
@@ -94,6 +96,7 @@ docs/
 | 运行结束记录 | 服务进程内存（有界，约百条） | `server/modules/diagnostics`：每个 run 为什么结束（见 [chat.md](./chat.md)）。刻意不入库——它服务于"刚刚出了什么事"，重启即弃；`GET /api/diagnostics/runs` 读出，前端诊断报告把它和浏览器侧证据合成一份文件 |
 | 回合失败最终错误（每会话一行） | `session_turn_failures` 表 | 通知编排层 `notifyRunFailed` 落库（引擎转录普遍只留逐次重试行、不留最终错误）；agy 历史读取用它把重载后时间线末尾的折叠错误行改写为用户在推送里看到的最终错误（`antigravity-sessions.provider.ts` 的 `overlayStoredTurnFailure`，仅末行为错误且记录更新时生效）；会话删除不级联清理，孤儿行无害 |
 | 执行编排索引与发件箱 | `execution_batches` / `execution_tasks` / `execution_runs` / `execution_cancellation_tombstones` / `execution_callbacks`（`auth.db`） + 事件流 `~/.cloudcli/executions/<runId>/events.jsonl` | 主体隔离幂等（`UNIQUE(principal_key, request_id)`）、显式批次封存、按 `worker_session_id` 接管手动续聊、非抢断回调租约与崩溃恢复。启动仅恢复数据库记录，脚本进程停止情况不明时保留现场 |
+| 多实例 Bot 控制面与工作区记忆 | `bots` 表 + `sessions` 的 `bot_id`/`bot_l0_snapshot` 列 + `scheduled_jobs.bot_id` 列 + `scheduled_job_runs.launched_at` 列（`auth.db`） + 工作区 `{AGENTS.md, MEMORY.md, .bot/{STATE.md, episodes/, knowledge/, ledger.jsonl, index.db, consolidation-cursors.json}}` | 严格遵守「一工作目录一专属 Bot」（创建时按真实目录查重，项目仍用原绝对路径关联，`bots.project_path UNIQUE`，归档后仍占用原目录，永久删除后才能重新绑定，前端目录选择器置灰已绑定目录），默认权限档位 `acceptEdits`（自动接受编辑，`bypassPermissions` 须按 Bot 显式授权）；`auth.db` 仅保存控制面元数据，Bot 记忆全部收归工作区（无 `~/.cloudcli/bots/` 宿主副本）。工作目录在磁盘存在时由 `bot-workspace.store.ts` 幂等初始化 `AGENTS.md`（受控标记块，不覆盖已有项目规范）、`MEMORY.md`、`.bot/STATE.md`、`.bot/episodes/`、`.bot/knowledge/` 并将 `.bot/`（子目录工作区写入 `/<rel>/.bot/`）写入真实 Git 仓库根的 `.git/info/exclude`（兼容普通仓与 linked worktree；创建写盘失败自动回滚 `bots` 行，读取/列表按单 Bot 隔离文件系统异常并通过 `workspaceSyncError` 报告同步故障，更新走先写 Markdown 再刷 DB 镜像）；`.bot/ledger.jsonl` 是工作区级追加事件原件（带幂等 `opId`、`supersedesRecordId` 单事件替换、循环写满 `fsync`、崩溃尾行截断恢复与 Fail-Stop 损坏检测；不按 `botId` 拒收旧条目，同目录删旧 Bot 保留 `.bot/` 后新建 Bot 可无缝继承记忆）；`.bot/index.db`（schema v3）为唯一派生 SQLite 库，同库合并维护账本混合视图（`applied_ops`/`invalidated_tombstones`/`memory_records`（含 `embedding_json`/`embedding_dim`/`embedding_model`）/`memory_fts` + `ledger_applied_byte_offset`/`ledger_embedding_model` 游标）与工作区 Markdown H1/H2/H3 增量切片混合索引（`md_files`/`md_chunks`/`md_chunks_fts`，CJK 2/3-gram + BM25 零配置降级，配置 Embedding 后账本与工作区 Markdown 双路均启用 FTS5 + 向量余弦相似度 RRF 混合重排，且单次 `recall()` 仅计算一次 query 向量双路共享、探测失败即单次快速降级 FTS5；嵌入请求按 32 条切批串行发送，单批失败保留已成功批并由下次同步/召回自动补算，仅全部成功时写入完成标记；支持设置页「Bot 记忆」（`app_config` 键 `bot_memory_embedding_settings`，经 `/api/bots/settings/embedding*` 提供热生效读写、API Key 脱敏、`/test` 连通性探针、`/models` 模型列表拉取及一键恢复环境变量，显式 `clearApiKey` 持久化 `apiKeyCleared` 标记阻止同源回退读 env Key，跨 origin 变更自动丢弃旧 UI Key）覆盖 `CLOUDCLI_BOT_EMBEDDING_{URL,MODEL,API_KEY,TIMEOUT_MS,MIN_COSINE}`；同时支持在「Bot 记忆」设置页通过 `app_config` 键 `bot_consolidation_settings`（`/api/bots/settings/consolidation`）配置全局后台记忆整理引擎、模型与思考等级（`bot_default` 跟随各 Bot 自身引擎，`custom` 固定指定四家 Coordinator 引擎之一并热生效）），缺失或旧版 `.bot/index.db` 时直接走临时库 + `rename` 单次原子全量重建账本与 Markdown 切片（显式重建在 `MEMORY.md` 非空时先对账吸收手写行，缺失/清空时从账本恢复）；`BotMemoryManager` 按规范化工作区路径串行加锁，所有写操作在队内执行前复核 Bot 归属、活跃态与删除栅栏，目录缺失时快速失败（`BOT_WORKSPACE_UNAVAILABLE`），权限/I/O 异常显式透传不静默返空；同步维护 `MEMORY.md`（`<!-- mem:<recordId> -->` 锚点，标失效/替换自动清理或重绑；手改 `MEMORY.md` 新增无锚点行、修改锚点行正文或删除行时按 `index_meta.memory_md_reconciled_sha256` + `memory_md_reconciled_ids` 基线双向对账入 `.bot/ledger.jsonl` 并原地回填锚点、保护未完成镜像的账本提交且抑制自写回声；超过 28 条或 3200 字高水位时按保留分滞回归档冷条目至 `.bot/knowledge/memory-archive.md` 回落至 20 条 / 2200 字以内，归档项保留原锚点与账本活跃态，与对账、失效清理及索引重建联动防回灌）与可选外部记忆提供者（`BotExternalMemoryProvider` / `CLOUDCLI_BOT_EXTERNAL_MEMORY_URL`，支持并行 `AbortSignal` `recall`、`retain` 与 `invalidate` 同步及本地墓碑兜底过滤，fail-open 不影响本地原件）；Claude/Codex 会话首次运行时将角色快照冻结写入 `sessions.bot_l0_snapshot`（修改角色设定仅影响新会话或 `/clear` 清空快照后）；Bot 归档同事务停用关联定时任务并撤销未启动（`launched_at IS NULL`）的在途运行记录；已归档 Bot 可经 `DELETE /api/bots/:botId` 永久删除（经 `runWorkspaceExclusive` 串行排空工作区队列并阻止在途写入复活账本，解绑会话并删定时任务，根目录 `AGENTS.md`/`MEMORY.md` 始终保留，仅 `cleanWorkspaceMeta=true` 时清理 `.bot/` 目录并在失败时返回 `workspaceMetaCleanupError`）；项目强删（`force=true`）置位 `isProjectForceDeleting` 发射围栏、释放 `.bot/index.db` 句柄并同事务清理定时任务与控制面行（保留工作区磁盘文件） |
 | 前端构建产物 | `dist/`（vite build） | Express 静态托管 + SPA fallback |
 | 服务端构建产物 | `dist-server/` | `tsc + tsc-alias` 先产出 `dist-server.next`，`scripts/promote-dist-server.mjs` 原子晋升（保留 `dist-server.old`；`preserver` 钩子启动前自愈） |
 
@@ -104,6 +107,7 @@ docs/
 
 - **JWT**：`server/modules/auth/auth.middleware.ts`。密钥取 env `JWT_SECRET`，否则自动生成入库（`app_config.jwt_secret`）。token 7 天有效，半衰期自动刷新（响应头 `X-Refreshed-Token`）。`/api/*` 一律 `Cache-Control: no-store` 且关闭 ETag——304 会让浏览器把缓存里旧 200 的过期刷新 token 交回前端；前端对响应头 token 也只接受未过期且不早于当前 token 的（`storeRefreshedAuthToken`）。WS 走 query string 或 Authorization 头鉴权（`websocket-auth.service.ts`）。
 - **执行 MCP 与 REST**：`/mcp/execution` 在通用 `/api` 鉴权之外单独挂载，仅接受本机非浏览器请求并校验传输层凭据（外部静态 `CLOUDCLI_EXECUTION_TOKEN`，或受管 stdio 桥 `cloudcli-execution` 携带的受管令牌：带会话头时按总控身份结算，不带时等同外部编排器；无工具参数令牌，Worker 会话带会话头也在服务端拒绝）；`/api/executions` 与 `/api/settings/execution` 挂在 `authenticateToken` + `parseAuthenticatedBody` 之后。聊天编排由全局设置控制，关闭后带会话头的调用立即失去总控身份。外部静态凭据独立。详情见 providers.md「本机执行 MCP」。
+- **Bot 记忆 MCP、REST 与运行态接线**：`/mcp/bots` 在通用 `/api` 鉴权之外单独挂载（`parsePublicBody` 1MB），仅接受本机非浏览器直连请求，并通过绑定 `(botId, sessionId, generation)` 的内存态不透明 Bearer 令牌与三合一忙态校验防越权（工具入参严格模式，不接受 `botId` 或令牌，暴露 `bot_state_get`、`bot_state_patch`、`bot_memory_recall`、`bot_memory_retain`、`bot_memory_invalidate`、`bot_profile_propose` 6 个工具并透传 `opId` 幂等与 `409 BOT_MEMORY_OP_CONFLICT`，其中 `bot_profile_propose` 生成唯一 `proposalId` 区分同人设不同目标的提案）；`/api/bots` 管理 REST 路由挂在 `authenticateToken` + `parseAuthenticatedBody` 之后（含 `DELETE /api/bots/:botId`，仅允许删除已归档 Bot 并解绑会话，已无 `/pause` 路由）；受管 MCP 权限边界：`cloudcli-bot`、`cloudcli-execution`、`cloudcli-scheduled-tasks` 在 Claude/ZCode/Antigravity 自动放行，`cloudcli-browser` 仍按原策略审批；仅在活跃 Bot 会话按会话动态注入 `cloudcli-bot`（覆盖 ZCode / Claude / Codex / Antigravity 四家 Coordinator 引擎，经 `cloudcli bots-mcp` stdio 桥转发），组合根在启动时调用 `botsRuntime.startup()` 挂接活跃 Bot 工作区文件监听，并经 `setBotSessionTurnHook`、`setScheduledJobBotHook`、`setScheduledJobRotationHook`、`setBotDeactivationHook`、`setSessionInvalidationHook`、`setProjectDeleteLifecycleHook` 完成单 Bot 互斥、AC-3 起跑前二次校验、AC-4 原子会话初始化、工作区文件监听（`AGENTS.md`/`MEMORY.md`/`.bot/STATE.md` 变化经 `broadcastBotsChanged` 推送轻量 `bots_changed` WS 帧实时刷新前端）以及 `BotAutoConsolidator`（按 `sessionId` 独立维护 5 分钟空闲队列并持久化增量游标至 `.bot/consolidation-cursors.json`（待重试的整理计划必须包含提取时的工作台快照，校验失败时保留游标并丢弃无效计划），在空闲、`/clear`、定时轮转、上下文压缩完成（手动 `/compact` 与引擎自动压缩）四处经 `runEphemeralAgentPrompt` 按留头保尾双窗口与工具状态摘要提炼更新 `.bot/episodes/YYYY-MM-DD.md` / `.bot/STATE.md` / `MEMORY.md`（跳过 `compact` 通知行、`isCompactSummary` 全量摘要与纯 `/compact` 指令，支持按白名单 `[id=<recordId>]` 单事件替换冲突旧记忆与作废过期规则）并广播 `bots_changed`，压缩成功后同步清空该会话内存态联想去重集以便压缩后按需重召回，前台抢占经同步 `preempt` + 每步 `await` 代次复核 + 工作台 CAS 比对保证零脏写且绝不改写 `AGENTS.md`）。
 - Git 面板和编排统一在主仓 `.worktrees/` 创建链接工作树，必要时写入 Git 本地 `info/exclude`。子目录项目保留仓库相对路径。
 - **可选 API key**：普通 `/api` 请求受 `validateApiKey` 保护；任务桥接和签名媒体读取入口在此前挂载并使用各自专用凭据；agent 模块另走 API key / 平台双模鉴权。
 - **请求体在鉴权后解析**（上游 #1805）：`express.json/urlencoded` 不再全局挂载，而是按挂载点跟在鉴权中间件之后（`parseAuthenticatedBody`，50MB）；自鉴权的入口（任务桥、执行 MCP、签名媒体、登录、agent API 的 key 鉴权）用 1MB 的 `parsePublicBody`，未认证客户端无法让服务器缓冲大载荷。
@@ -115,6 +119,8 @@ docs/
 - **代理的固有代价**：任何已登录用户都能读写服务器本机任意端口的 HTTP 服务；被代理页面运行在 cloudcli 同源下，其脚本能访问本源的 `localStorage`。代理的对象是用户自己机器上的本地服务，以此为前提接受这两点。
 
 ## 构建与部署
+
+Web 端只通知新版本。为兼容旧页面，受保护的 `POST /api/system/update` 返回 HTTP 410 和可读错误，不执行安装或重启命令。
 
 ```bash
 npm run build        # build:client (vite → dist/) + build:server (tsc → dist-server 原子晋升)
@@ -149,4 +155,4 @@ npm run typecheck    # 前后端双 tsconfig --noEmit
 
 ### 并行实例与定制版升级保护
 
-`CLOUDCLI_STATE_DIR` 为网页状态（`auth.db`、`local-server.json`、`plugins`、`browser-use`、`executions`、`tasks` 等）指定独立目录，默认仍为 `~/.cloudcli`。多实例共享引擎会话与 `~/.cloudcli/assets` 附件时设 `CLOUDCLI_SHARED_ASSETS=1` 停用该实例的附件清扫，设 `CLOUDCLI_DISABLE_MANAGED_MCP=1` 跳过受管 MCP（含 `cloudcli-browser`、`cloudcli-scheduled-tasks` 与 `cloudcli-execution`）自动写入共享引擎配置。`/health` 额外返回 `customBuild: true`（启用 `CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX=1` 时同步声明 `antigravityStrictResume`、`antigravityStrictUnrestrictedResume` 与 `antigravityStructuredQuota` 能力位），`POST /api/system/update` 在定制构建下拒绝执行全局 npm 或就地 Git 覆盖更新。
+`CLOUDCLI_STATE_DIR` 为网页状态（`auth.db`、`local-server.json`、`plugins`、`browser-use`、`executions`、`tasks` 等）指定独立目录，默认仍为 `~/.cloudcli`。多实例共享引擎会话与 `~/.cloudcli/assets` 附件时设 `CLOUDCLI_SHARED_ASSETS=1` 停用该实例的附件清扫，设 `CLOUDCLI_DISABLE_MANAGED_MCP=1` 跳过受管 MCP（含 `cloudcli-browser`、`cloudcli-scheduled-tasks` 与 `cloudcli-execution`）自动写入共享引擎配置。`/health` 额外返回 `customBuild: true`（启用 `CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX=1` 时同步声明 `antigravityStrictResume`、`antigravityStrictUnrestrictedResume` 与 `antigravityStructuredQuota` 能力位），`POST /api/system/update` 沿用上游 HTTP 410 只读停用契约且 `cloudcli update` CLI 禁止以全局 `@cloudcli-ai/cloudcli` 覆盖个人定制版。

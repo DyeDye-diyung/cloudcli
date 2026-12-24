@@ -40,7 +40,6 @@ import AttachmentRejectionNotice from '@/modules/chat/composer/AttachmentRejecti
 import VoiceInputButton from '@/modules/chat/composer/VoiceInputButton';
 import PermissionRequestsBanner from '@/modules/chat/composer/PermissionRequestsBanner';
 import { useApprovalNoteStatuses } from '@/modules/chat/utils/approvalNoteStatusStore';
-import TokenUsageSummary from '@/modules/chat/composer/TokenUsageSummary';
 import ComposerUsageStatusLine from '@/modules/chat/composer/ComposerUsageStatusLine';
 import QueuedMessageCard from '@/modules/chat/composer/QueuedMessageCard';
 import SteeredMessageCard from '@/modules/chat/composer/SteeredMessageCard';
@@ -79,6 +78,7 @@ type ChatComposerProps = {
   ) => void;
   handleGrantToolPermission: (suggestion: { entry: string; toolName: string }) => { success: boolean };
   sessionId?: string | null;
+  workspacePath?: string | null;
   onNavigateToSession?: (sessionId: string) => void;
   onDismissPermissionRequest?: (requestId: string) => void;
   onInsertIntoComposer?: (text: string) => void;
@@ -231,6 +231,7 @@ function ChatComposer({
   handlePermissionDecision,
   handleGrantToolPermission,
   sessionId = null,
+  workspacePath = null,
   onNavigateToSession,
   onDismissPermissionRequest,
   onInsertIntoComposer,
@@ -517,10 +518,25 @@ function ChatComposer({
   const approvalNoteStatuses = useApprovalNoteStatuses(sessionId);
   const showPermissionBanner = hasPendingPermissions || approvalNoteStatuses.length > 0;
   const hasActivityIndicator = Boolean(activity && !hasPendingPermissions);
-  // The mobile usage line's bar doubles as the composer divider, so the
-  // footer must drop its own border-t while the line renders (desktop never
-  // sees the line and keeps the border).
+  // The usage line's bar doubles as the composer divider on every breakpoint,
+  // so the footer must drop its own border-t while the line renders.
   const showUsageDivider = readTokenUsageTotals(tokenBudget).contextWindow > 0;
+  // The one usage-detail entry, shared by the tools row and the question-panel
+  // fallback (the panel replaces the input, but how to answer often depends on
+  // how much context is left, so the entry stays reachable below it).
+  // Lucide's Activity fills 20×19.6 of its 24×24 viewBox; scale down to 14px
+  // with absoluteStrokeWidth so its optical height and 4/3px physical stroke
+  // match the neighboring Plus and X icons.
+  const usageDetailButton = (
+    <PromptInputButton
+      tooltip={{ content: t('chat:misc.showTokenUsage') }}
+      onClick={onShowTokenUsage}
+      aria-label={t('chat:misc.showTokenUsage')}
+      className="[&_svg]:size-[14px]"
+    >
+      <ActivityIcon size={14} strokeWidth={4 / 3} absoluteStrokeWidth />
+    </PromptInputButton>
+  );
 
   const hasQueuedDraft = Boolean(queuedDraft);
   const isBusy = isInputBlocked ?? (isLoading || Boolean(hasActiveBackgroundTasks));
@@ -637,6 +653,7 @@ function ChatComposer({
             provider={provider}
             providerLabel={providerLabel}
             sessionId={sessionId}
+            workspacePath={workspacePath}
             pendingPermissionRequests={pendingPermissionRequests}
             handlePermissionDecision={handlePermissionDecision}
             handleGrantToolPermission={handleGrantToolPermission}
@@ -717,7 +734,7 @@ function ChatComposer({
           how much context is left, so the token usage stays reachable below it. */}
       {hasQuestionPanel && (
         <div className="chat-content-width mx-auto flex justify-end">
-          <TokenUsageSummary usage={tokenBudget} onClick={onShowTokenUsage} />
+          {usageDetailButton}
         </div>
       )}
 
@@ -898,21 +915,20 @@ function ChatComposer({
             />
         </PromptInputBody>
 
-        {/* Mobile usage status line: numbers + a full-width bar that doubles
-            as the divider between the textarea and the footer tools, so the
-            reading no longer lives only behind the ＋ panel; desktop keeps
-            its chip in the tools row. Passive on purpose: a tap target
-            spanning the bar was constantly mis-hit on phones, so opening the
-            breakdown moved to the footer's usage button. */}
-        <div className="sm:hidden">
-          <ComposerUsageStatusLine tokenBudget={tokenBudget} />
-        </div>
+        {/* Usage status line: numbers + a full-width bar that doubles as the
+            divider between the textarea and the footer tools, so the footer
+            drops its border-t while this renders. Rendered on every breakpoint
+            (2026-12-21: the desktop numeric chip folded away). Passive on
+            purpose: a tap target spanning the bar was constantly mis-hit on
+            phones, so opening the breakdown moved to the footer's usage
+            button. */}
+        <ComposerUsageStatusLine tokenBudget={tokenBudget} />
 
         <PromptInputFooter
           className={
             cn(
               isFullscreen ? 'composer-fullscreen-footer shrink-0 border-t border-border/50 bg-background' : undefined,
-              showUsageDivider && 'border-t-0 sm:border-t',
+              showUsageDivider && 'border-t-0',
             )
           }
         >
@@ -951,28 +967,13 @@ function ChatComposer({
               <VoiceInputButton state={voiceState} onToggle={voiceToggle} errorMsg={voiceError} />
             )}
 
-            {/* Usage entry, like the paperclip: phones get an always-present
-                icon button (no hover to preview anything, and the panel holds
-                session totals even before the status line has a window to
-                measure); desktop keeps the numeric chip. Not folded into the
-                ＋ panel — it is read constantly. */}
-            <div className="sm:hidden">
-              <PromptInputButton
-                tooltip={{ content: t('chat:misc.showTokenUsage') }}
-                onClick={onShowTokenUsage}
-                aria-label={t('chat:misc.showTokenUsage')}
-                // Lucide's Activity fills 20×19.6 of its 24×24 viewBox; scale down
-                // to 14px with absoluteStrokeWidth so its optical height and 4/3px
-                // physical stroke match the neighboring Plus and X icons.
-                className="[&_svg]:size-[14px]"
-              >
-                <ActivityIcon size={14} strokeWidth={4 / 3} absoluteStrokeWidth />
-              </PromptInputButton>
-            </div>
-
-            <div className="hidden sm:block">
-              <TokenUsageSummary usage={tokenBudget} onClick={onShowTokenUsage} />
-            </div>
+            {/* Usage entry, like the paperclip: an always-present icon button
+                on every breakpoint (2026-12-21: the desktop numeric chip
+                folded into this same button). Touch has no hover to preview
+                anything, and the panel holds session totals even before the
+                status line has a window to measure. Not folded into the ＋
+                panel — it is read constantly. */}
+            {usageDetailButton}
 
             {onClearContext && (
               <div className="hidden sm:inline-flex">

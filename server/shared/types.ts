@@ -79,6 +79,7 @@ import type {
   ApprovalNoteStatus,
   AsyncQuestion,
   BackgroundTaskSummary,
+  BotContextBadge,
   CompactionInfo,
   GatewayEventKind,
   LLMProvider,
@@ -111,6 +112,7 @@ export type {
   ApprovalNoteStatus,
   AsyncQuestion,
   BackgroundTaskSummary,
+  BotContextBadge,
   CompactionInfo,
   GatewayEventKind,
   LLMProvider,
@@ -2376,3 +2378,583 @@ export type ExecutionCaller = {
 
 /** Worker access levels validated by the execution settings schema before dispatch. */
 export type WorkerPermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions';
+
+// ---------------------------
+//----------------- MULTI-INSTANCE BOT & MEMORY TYPES ------------
+/**
+ * Lifecycle state of a project-scoped Bot instance (an Agent with persona, workbench, and memory).
+ *
+ * - `active`: available for manual turns, enabled scheduled runs, and `/mcp/bots` tool calls.
+ * - `archived`: soft-deleted from the active UI list; scheduled jobs are disabled and history,
+ *   workbench, and memory ledger remain read-only until restored.
+ */
+export type BotStatus = 'active' | 'archived';
+
+/**
+ * Provider identifiers that support acting as a Bot coordinator session
+ * (aligned with the provider runtime `supportsCoordinator` capability bit).
+ */
+export type BotCoordinatorProvider = 'claude' | 'codex' | 'zcode' | 'antigravity';
+
+/**
+ * Fixed-size short-term working memory (L1) persisted per Bot in `bots.working_state_json`.
+ *
+ * Serialized UTF-8 JSON is strictly capped at 2048 bytes by `bots.service.ts` so every
+ * wake-up or tool read stays bounded.
+ */
+export type BotWorkingState = {
+  activeGoals: string[];
+  blockers: string[];
+  nextWakeupNote: string;
+};
+
+/**
+ * Raw SQLite row shape for the `bots` control-plane table in `auth.db`.
+ *
+ * Callers outside the database layer should generally consume `BotRecord`, which parses
+ * `working_state_json` into a validated `BotWorkingState`.
+ */
+export type BotRow = {
+  bot_id: string;
+  project_path: string;
+  slug: string;
+  name: string;
+  avatar: string | null;
+  status: BotStatus;
+  default_provider: BotCoordinatorProvider;
+  default_model: string | null;
+  default_effort: string | null;
+  permission_mode: string;
+  soul_prompt: string;
+  working_state_json: string;
+  created_at: string;
+  updated_at: string;
+};
+
+/**
+ * Application-level Bot entity with parsed L1 working state and normalized timestamps.
+ *
+ * Shared across the `bots` service, REST/MCP adapters, and session/context services.
+ */
+export type BotRecord = {
+  botId: string;
+  projectPath: string;
+  slug: string;
+  name: string;
+  avatar: string | null;
+  status: BotStatus;
+  defaultProvider: BotCoordinatorProvider;
+  defaultModel: string | null;
+  defaultEffort: string | null;
+  permissionMode: string;
+  soulPrompt: string;
+  workingState: BotWorkingState;
+  /** Non-null when synchronizing `<workspace>/AGENTS.md` or `.bot/STATE.md` encountered an I/O error. */
+  workspaceSyncError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+/**
+ * Retention tier of a long-term Bot memory record in `ledger.jsonl`.
+ *
+ * - `episodic` (L2): session-scoped observations and situational progress.
+ * - `semantic` (L3): durable project rules, decisions, and user preferences.
+ */
+export type BotMemoryTier = 'episodic' | 'semantic';
+
+/**
+ * Classification tag attached to each long-term Bot memory record.
+ *
+ * Used for recall filtering and UI review; memory records provide reference context only
+ * and never grant tool or execution permissions.
+ */
+export type BotMemoryCategory =
+  | 'observation'
+  | 'experience'
+  | 'decision'
+  | 'preference';
+
+/**
+ * Append-only ledger event operation kind.
+ *
+ * - `upsert`: records a new memory entry and optionally supersedes an older entry atomically.
+ * - `invalidate`: marks an existing memory entry (`targetRecordId`) as permanently invalidated.
+ */
+export type BotMemoryLedgerOp = 'upsert' | 'invalidate';
+
+/**
+ * Single append-only JSONL event stored in `<workspace>/.bot/ledger.jsonl`.
+ *
+ * `opId` acts as the idempotency key for crash/retry deduplication. Replacing an older
+ * memory uses a single `upsert` event carrying `supersedesRecordId` so creation and
+ * invalidation are atomic on disk and during replay.
+ */
+export type BotMemoryLedgerRecord = {
+  /** Idempotency key per ledger event for retry deduplication across crash/replay. */
+  opId: string;
+  recordId: string;
+  botId: string;
+  op: BotMemoryLedgerOp;
+  tier: BotMemoryTier;
+  category: BotMemoryCategory;
+  content: string;
+  importance: 1 | 2 | 3 | 4 | 5;
+  tags: string[];
+  /** Automatically stamped by server from the active session (clickable in UI for audit). */
+  sourceSessionId?: string;
+  /** Optional trigger condition / applicability note for semantic rules. */
+  whenCondition?: string;
+  /** Optional objective reference (command/test/commit note) for human review. */
+  evidenceNote?: string;
+  /** Present on `upsert` when replacing/correcting an older memory atomically. */
+  supersedesRecordId?: string;
+  /** Present on `invalidate` to identify the invalidated memory record. */
+  targetRecordId?: string;
+  recordedAtMs: number;
+};
+
+/**
+ * Ranked active memory item returned by workspace memory recall (`.bot/index.db` + external providers).
+ *
+ * Invalidated or superseded records must never appear in recall hits.
+ */
+export type BotMemoryRecallHit = {
+  recordId: string;
+  tier: BotMemoryTier;
+  category: BotMemoryCategory;
+  content: string;
+  importance: number;
+  score: number;
+  sourceSessionId?: string;
+  whenCondition?: string;
+  evidenceNote?: string;
+  recordedAtMs: number;
+};
+
+/**
+ * Snapshot of a Bot memory record for UI inspection and audit listings, including invalidation state.
+ */
+export type BotMemoryInspectRecord = {
+  recordId: string;
+  botId: string;
+  tier: BotMemoryTier;
+  category: BotMemoryCategory;
+  content: string;
+  importance: number;
+  tags: string[];
+  sourceSessionId?: string;
+  whenCondition?: string;
+  evidenceNote?: string;
+  supersedesRecordId?: string;
+  invalidated: boolean;
+  invalidatedAtMs?: number;
+  recordedAtMs: number;
+};
+
+// ---------------------------
+//----------------- BOT MEMORY INDEX AND PROVIDERS ------------
+
+/**
+ * Pluggable text embedding provider used for hybrid FTS5 + vector RRF recall.
+ * Works with local Ollama / oMLX or cloud OpenAI-compatible embedding endpoints.
+ */
+export type BotEmbeddingProvider = {
+  readonly modelId: string;
+  embed(texts: string[], signal?: AbortSignal): Promise<number[][]>;
+};
+
+/**
+ * Pluggable third-party memory backend contract (e.g. Mem0, OpenMemory, custom MCP/HTTP bridge).
+ * Local Markdown files and ledger always remain the primary source of truth.
+ */
+export type BotExternalMemoryProvider = {
+  readonly id: string;
+  recall(
+    input: {
+      botId: string;
+      projectPath: string | null;
+      query: string;
+      tiers?: BotMemoryTier[];
+      categories?: BotMemoryCategory[];
+      limit: number;
+      nowMs: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<BotMemoryRecallHit[]>;
+  retain?(
+    input: {
+      botId: string;
+      projectPath: string | null;
+      record: BotMemoryLedgerRecord;
+    },
+    signal?: AbortSignal,
+  ): Promise<void>;
+  invalidate?(
+    input: {
+      botId: string;
+      projectPath: string | null;
+      targetRecordId: string;
+      opId: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<void>;
+  close?(botId?: string): void;
+};
+
+/** Counts files and chunks processed by a workspace sync, including full rebuilds. */
+export type WorkspaceMarkdownIndexSyncResult = {
+  indexedFiles: number;
+  removedFiles: number;
+  totalChunks: number;
+  embeddedChunks: number;
+  rebuilt: boolean;
+};
+
+/** Filters and optional precomputed query vector used by both ledger and Markdown recall. */
+export type WorkspaceMarkdownRecallInput = {
+  projectPath: string;
+  query: string;
+  tiers?: BotMemoryTier[];
+  categories?: BotMemoryCategory[];
+  limit?: number;
+  nowMs?: number;
+  precomputedQueryVector?: number[] | null;
+};
+
+/** Filters and pagination for inspecting ledger records, including optional invalidated entries. */
+export type WorkspaceLedgerListOptions = {
+  query?: string;
+  includeInvalidated?: boolean;
+  tiers?: BotMemoryTier[];
+  categories?: BotMemoryCategory[];
+  limit?: number;
+  offset?: number;
+};
+
+/** Committed ledger records and their corresponding byte offset for atomic index rebuilds. */
+export type WorkspaceLedgerRebuildInput = {
+  records: BotMemoryLedgerRecord[];
+  finalByteOffset: number;
+};
+
+/** Workspace index contract used by Bot memory management for ledger replay, recall and reconciliation. */
+export type BotWorkspaceMarkdownIndex = {
+  needsRebuild(projectPath: string): Promise<boolean>;
+  getAppliedOffset(projectPath: string): Promise<number>;
+  getAppliedOp(projectPath: string, opId: string): Promise<BotMemoryLedgerRecord | null>;
+  getReconciledMemorySha256(projectPath: string): Promise<string | null>;
+  setReconciledMemorySha256(projectPath: string, sha256: string): Promise<void>;
+  getReconciledMemoryIds(projectPath: string): Promise<string[] | null>;
+  setReconciledMemoryIds(projectPath: string, recordIds: readonly string[]): Promise<void>;
+  getInvalidatedRecordIds?(
+    projectPath: string,
+    candidateIds: readonly string[],
+  ): Promise<Set<string>>;
+  applyCommittedBatch(
+    projectPath: string,
+    records: BotMemoryLedgerRecord[],
+    nextByteOffset: number,
+  ): Promise<{ appliedCount: number; skippedDuplicateCount: number }>;
+  embedQuery?(query: string): Promise<number[] | null>;
+  recallLedger(input: WorkspaceMarkdownRecallInput): Promise<BotMemoryRecallHit[]>;
+  listLedgerRecords(
+    projectPath: string,
+    options?: WorkspaceLedgerListOptions,
+  ): Promise<{ records: BotMemoryInspectRecord[]; total: number }>;
+  syncWorkspace(projectPath: string): Promise<WorkspaceMarkdownIndexSyncResult>;
+  rebuildWorkspace(
+    projectPath: string,
+    ledger?: WorkspaceLedgerRebuildInput,
+  ): Promise<{
+    indexedFiles: number;
+    totalChunks: number;
+    embeddedChunks: number;
+    indexedLedgerCount: number;
+  }>;
+  recallWorkspace(input: WorkspaceMarkdownRecallInput): Promise<BotMemoryRecallHit[]>;
+  close(projectPath?: string): void;
+};
+
+// ---------------------------
+
+/**
+ * A server-injected, per-session dynamic MCP server descriptor handed to a
+ * provider runtime without mutating any engine's global user MCP configuration.
+ * Consumed by `bots`, `websocket`, and Coordinator `providers` (ZCode, Claude, Codex, Antigravity).
+ */
+export type SessionDynamicMcpServer =
+  | {
+      type: 'stdio';
+      name: string;
+      command: string;
+      args: string[];
+      cwd?: string;
+      env?: Record<string, string>;
+      isolation?: string;
+      alwaysLoad?: boolean;
+    }
+  | {
+      type: 'http';
+      name: string;
+      url: string;
+      headers?: Record<string, string>;
+      isolation?: string;
+      alwaysLoad?: boolean;
+    };
+
+/** Entry channel driving one Bot turn, tracked by `botRunRegistry`. */
+export type BotRunSource = 'interactive' | 'scheduled' | 'callback';
+
+/** Verified identity resolved from a per-session Bot MCP opaque Bearer token. */
+export type BotSessionTokenClaims = {
+  botId: string;
+  sessionId: string;
+  generation: number;
+};
+
+/**
+ * Partial patch accepted by `botsService.patchWorkingState`, `bot_state_patch` MCP,
+ * REST working-state updates, and background consolidation plans.
+ */
+export type PatchBotWorkingStateInput = {
+  activeGoals?: string[];
+  blockers?: string[];
+  nextWakeupNote?: string;
+};
+
+// ---------------------------
+
+//----------------- BOT CONSOLIDATION CONTRACTS ------------
+/** Lifecycle boundary that triggered background memory consolidation for a Bot session. */
+export type BotConsolidationTrigger = 'idle' | 'clear' | 'rotation' | 'compact';
+
+/** Durable semantic fact extracted during background Bot conversation consolidation. */
+export type BotConsolidationFact = {
+  content: string;
+  category: BotMemoryCategory;
+  importance?: number;
+  tags?: string[];
+  /** Optional active `MEMORY.md` ledger `recordId` that this updated fact atomically replaces. */
+  supersedesRecordId?: string;
+};
+
+/**
+ * Validated incremental update plan produced by a Bot consolidation extractor
+ * (local Agent JSON output or rule-based fallback).
+ */
+export type BotConsolidationPlan = {
+  episodeSummary: string;
+  episodeBullets?: string[];
+  statePatch?: PatchBotWorkingStateInput;
+  durableFacts?: BotConsolidationFact[];
+  /** Active `MEMORY.md` ledger `recordId`s retired without a replacement fact. */
+  invalidatedRecordIds?: string[];
+};
+
+/**
+ * Input snapshot handed to a `BotConsolidationExtractor` for one incremental session delta.
+ */
+export type BotConsolidationContext = {
+  bot: BotRecord;
+  sessionId: string;
+  trigger: BotConsolidationTrigger;
+  messages: NormalizedMessage[];
+  alreadyPatchedStateInDelta: boolean;
+  /**
+   * Whether the extractor may degrade to the rule-based fallback on local Agent errors.
+   * `BotAutoConsolidator` sets this to `false` on early `idle` failures so the cursor stays
+   * put and retries on the next consolidation cycle instead of losing structured extraction.
+   */
+  allowFallback?: boolean;
+};
+
+/**
+ * Pluggable distillation strategy turning an incremental session transcript delta into a
+ * structured `BotConsolidationPlan` (or `null` when nothing substantive occurred).
+ */
+export type BotConsolidationExtractor = (
+  context: BotConsolidationContext,
+  signal: AbortSignal,
+) => Promise<BotConsolidationPlan | null> | BotConsolidationPlan | null;
+
+/**
+ * Checkpointed extraction payload persisted before mutating ledger/workbench state
+ * so retries across days, triggers, or restarts replay identical `opId` payloads.
+ */
+export type PersistedPendingConsolidation = {
+  baseOpKey: string;
+  dateKey: string;
+  timestampMs: number;
+  trigger: BotConsolidationTrigger;
+  plan: BotConsolidationPlan;
+  /** Snapshot of the Bot's working state when `plan` was extracted, used for CAS on retry. */
+  baselineWorkingState: BotWorkingState;
+};
+
+/**
+ * Per-session incremental consolidation cursor persisted in
+ * `<projectPath>/.bot/consolidation-cursors.json`.
+ */
+export type PersistedConsolidationCursor = {
+  processedCount: number;
+  lastMessageKey: string;
+  updatedAtMs: number;
+  pending?: PersistedPendingConsolidation;
+  /** Consecutive deferred `idle` extraction failures against this cursor position. */
+  consecutiveFailures?: number;
+};
+
+/**
+ * Debounced filesystem watcher contract tracking active Bots' workspace Markdown files
+ * (`AGENTS.md`, `MEMORY.md`, `.bot/STATE.md`) and notifying connected clients on edits.
+ * Shared across `bot-workspace-watcher.service.ts` and `bots-runtime.service.ts`.
+ */
+export type BotWorkspaceWatcher = {
+  watchBot(botId: string, projectPath: string): void;
+  unwatchBot(botId: string): void;
+  syncAllActiveBots(): void;
+  close(): void;
+};
+
+// ---------------------------
+
+//----------------- MCP TOOL RESULT NORMALIZATION ------------
+/**
+ * Canonical MCP tool result shape produced by the backend normalization layer
+ * (`codex-thread-items`, `message-unification`, and `chat-session-writer`) so
+ * frontend renderers consume one uniform `{ content, isError, toolUseResult }`
+ * contract regardless of which engine executed the MCP call.
+ */
+export type NormalizedMcpToolResult = {
+  content: string;
+  isError: boolean;
+  toolUseResult?: unknown;
+};
+
+// ---------------------------
+
+//----------------- ZCODE BACKGROUND BASH WATCHDOG ------------
+/**
+ * Why the ZCode background Bash watchdog decided to cancel a leaked task.
+ * Shared by `zcode-background-bash-watchdog.ts` and `zcode-runtime.provider.ts`.
+ */
+export type ZcodeBashWatchdogCause = 'max-runtime' | 'stall';
+
+// ---------------------------
+
+//----------------- BOT EMBEDDING SETTINGS ------------
+/**
+ * Where the active Bot memory embedding configuration currently comes from:
+ * - `'ui'`: saved explicitly via the Settings UI (`app_config`) and enabled.
+ * - `'disabled'`: explicitly disabled via the Settings UI (overrides any env vars).
+ * - `'env'`: no UI override exists; derived from `CLOUDCLI_BOT_EMBEDDING_*` env vars.
+ * - `'none'`: neither UI nor env vars configure an embedding endpoint.
+ */
+export type BotEmbeddingSettingsSource = 'ui' | 'disabled' | 'env' | 'none';
+
+/**
+ * Redacted view of the Bot memory embedding configuration returned by
+ * `GET /api/bots/settings/embedding` and `PUT/DELETE` mutations.
+ * Never exposes the raw API key; shared across `bot-embedding-settings.service.ts`,
+ * `bots.routes.ts`, and backend tests.
+ */
+export type BotEmbeddingSettingsView = {
+  enabled: boolean;
+  endpointUrl: string;
+  model: string;
+  timeoutMs: number;
+  minVectorCosine: number;
+  hasApiKey: boolean;
+  apiKeyPreview: string;
+  source: BotEmbeddingSettingsSource;
+  envConfigured: boolean;
+};
+
+/**
+ * Mode controlling which engine runs background Bot memory consolidation:
+ * - `'bot_default'`: follow each Bot's own configured Coordinator provider/model.
+ * - `'custom'`: always use the globally configured consolidation provider/model/effort.
+ */
+export type BotConsolidationEngineMode = 'bot_default' | 'custom';
+
+/**
+ * Effective Bot background memory consolidation engine settings returned by
+ * `GET /api/bots/settings/consolidation` and `PUT/DELETE` mutations.
+ * Shared across `bot-consolidation-settings.service.ts`, `bot-agent-extractor.service.ts`,
+ * `bots.routes.ts`, and backend tests.
+ */
+export type BotConsolidationSettingsView = {
+  mode: BotConsolidationEngineMode;
+  provider: BotCoordinatorProvider | null;
+  model: string | null;
+  effort: string | null;
+};
+
+/**
+ * Typed payload accepted by `updateBotConsolidationSettings` from
+ * `PUT /api/bots/settings/consolidation`.
+ */
+export type UpdateBotConsolidationSettingsInput = {
+  mode: BotConsolidationEngineMode;
+  provider?: BotCoordinatorProvider | null;
+  model?: string | null;
+  effort?: string | null;
+};
+
+/**
+ * Typed payload accepted by `updateBotEmbeddingSettings` from `PUT /api/bots/settings/embedding`.
+ * Omitting `apiKey` preserves any previously stored key; setting `clearApiKey: true` removes it.
+ */
+export type UpdateBotEmbeddingSettingsInput = {
+  enabled: boolean;
+  endpointUrl: string;
+  model: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  timeoutMs?: number;
+  minVectorCosine?: number;
+};
+
+/**
+ * Payload accepted by `testBotEmbeddingConnection` (`POST /api/bots/settings/embedding/test`)
+ * to probe an unsaved form draft or the currently persisted API key.
+ */
+export type TestBotEmbeddingInput = {
+  endpointUrl: string;
+  model: string;
+  apiKey?: string;
+  useStoredApiKey?: boolean;
+  timeoutMs?: number;
+};
+
+/**
+ * Result returned by `POST /api/bots/settings/embedding/test` reporting live probe
+ * latency, returned vector dimensions, and any human-readable failure reason.
+ */
+export type TestBotEmbeddingResult = {
+  ok: boolean;
+  latencyMs: number;
+  model: string;
+  dimensions?: number;
+  error?: string;
+};
+
+/**
+ * Payload accepted by `fetchBotEmbeddingModels` (`POST /api/bots/settings/embedding/models`)
+ * to list models exposed by an OpenAI-compatible embedding host (`/v1/models`).
+ */
+export type FetchBotEmbeddingModelsInput = {
+  endpointUrl: string;
+  apiKey?: string;
+  useStoredApiKey?: boolean;
+  timeoutMs?: number;
+};
+
+/**
+ * Result returned by `POST /api/bots/settings/embedding/models`.
+ */
+export type FetchBotEmbeddingModelsResult = {
+  models: string[];
+  modelsUrl: string;
+};

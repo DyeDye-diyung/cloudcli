@@ -246,6 +246,17 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
                 </div>
               );
             })()}
+            {message.botContextBadge && (
+              <div className="mb-1 inline-flex max-w-full items-center gap-1 rounded-full border border-primary/20 bg-primary/5 px-2 py-0.5 text-[11px] font-medium text-primary">
+                <Bot className="h-3 w-3 flex-shrink-0" aria-hidden />
+                <span className="truncate">
+                  {t(`botContextBadge.${message.botContextBadge.mode}`, {
+                    name: message.botContextBadge.botName,
+                    defaultValue: `${message.botContextBadge.botName}`,
+                  })}
+                </span>
+              </div>
+            )}
             {userCopyContent.trim().length > 0 || (!message.images?.length && !message.files?.length) ? (
               <div className="group max-w-full rounded-2xl rounded-br-md border border-border/60 bg-muted/60 px-3 py-2 text-foreground shadow-sm dark:bg-gray-800/60 sm:px-4">
                 <div dir="auto" className="break-words font-chat text-sm">
@@ -278,17 +289,6 @@ const MessageComponent = memo(({ message, prevMessage, turnAnchorMessage, isTurn
                       className="cursor-not-allowed rounded p-1 opacity-40"
                     >
                       <PencilIcon className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                  {onForkFromMessage && message.transcriptAnchorId && (
-                    <button
-                      type="button"
-                      onClick={() => onForkFromMessage(message)}
-                      title={t('message.forkFromHere', { defaultValue: 'Fork from here' })}
-                      aria-label={t('message.forkFromHere', { defaultValue: 'Fork from here' })}
-                      className="rounded p-1 opacity-70 transition-opacity hover:bg-muted hover:opacity-100 focus-visible:opacity-100"
-                    >
-                      <GitBranchIcon className="h-3.5 w-3.5" />
                     </button>
                   )}
                   {shouldShowUserCopyControl && (

@@ -7,26 +7,11 @@
 - [聊天链路](core/chat.md) 发送侧 run 旅程、断线恢复、时间线 store 与渲染契约。
 - [前端架构](core/frontend.md) 状态分层、性能守则、i18n、PWA、多代理编排监管。
 
-## 需求（活文档，用户可见行为与验收标准）
+## 设计（未完成方案，落地后移入 archive/）
 
-- [Claude 账号显示](requirements/Claude账号显示.md) 设置页与额度区的 Claude 账号身份展示。
-- [Codex 会话标题](requirements/Codex会话标题.md) 自动命名行为与开关。
-- [Codex 驻留停止](requirements/Codex驻留停止.md) 驻留进程的停止语义与文案。
-- [全局编排任务](requirements/全局编排任务.md) 侧边栏入口、筛选和项目内任务处置、总控任务条。
-- [图片预览](requirements/图片预览.md) 统一图片查看器与本地图片引用解析。
-- [引用回复](requirements/引用回复.md) 消息引用与跨会话跳转。
-- [输入框上下文用量](requirements/输入框上下文用量.md) 用量 chip、移动端状态行与分母口径。
-
-## 设计（在途方案，落地后移入 archive/）
-
-- [Codex 会话驻留](design/Codex会话驻留.md) 一个应用会话一个 app-server 进程的驻留模型；残余待真实账号验收项与后续清单。
-- [Codex 子代理状态与主会话接续修复](design/Codex子代理状态与主会话接续修复.md) 主会话自动接续按用户决定先观察，不加补偿唤醒。
-- [Codex 异步提问卡](design/Codex异步提问卡.md) 回合中途提问的卡片化；第三轮评审拍板项实施中。
-- [Codex 编辑消息后驻留进程复用旧线程](design/Codex编辑消息后驻留进程复用旧线程.md) 编辑重发的线程归属修复，测试与实现进行中。
-- [Codex 驻留缺陷修复](design/Codex驻留缺陷修复.md) 驻留缺陷与一次性进程接续，完整验证与独立评审进行中。
-- [agy ACP 运行时](design/agyACP运行时.md) 提问+权限双桥接的 ACP 运行时；浏览器端到端验收待做。
-- [前端帧契约收口](design/前端帧契约收口.md) 阶段 2a 已实施，2b 待实施。
-- [消息契约收口](design/消息契约收口.md) 消息按 kind 收口；1c 消费侧按需迁移中。
+- [Codex 编辑消息后驻留进程复用旧线程](design/Codex编辑消息后驻留进程复用旧线程.md) 编辑重发换线程后的驻留复用守卫收紧。
+- [前端帧契约收口](design/前端帧契约收口.md) 前端时间线行的 `kind` 收窄谓词（2b）。
+- [Bot 记忆系统接入 QMD 外部知识库增强](design/Bot记忆系统接入QMD外部知识库增强.md) 基于 `BotExternalMemoryProvider` 直连本机 `qmd` HTTP daemon 做只读跨仓知识旁路召回、外部子超时隔离与 CLI 增量建索规范。
 
 ## 存档
 

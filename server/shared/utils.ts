@@ -27,6 +27,7 @@ import type { MessageInputForKind, VolatileMessageId } from '../../shared/protoc
 import { VOLATILE_MESSAGE_ID_PREFIX } from '../../shared/protocol/messageKinds.js';
 import { SUBAGENT_TOOL_NAME } from '../../shared/protocol/subagent.js';
 
+import { stripBotContextEnvelopeText } from './bot-context-envelope.js';
 import { parseFrontMatter } from './frontmatter.js';
 export { cloudcliStatePath } from './cloudcli-state.js';
 import { getGlobalImageAssetsDir } from './image-attachments.js';
@@ -35,6 +36,7 @@ import type {
   ApiSuccessShape,
   AppErrorOptions,
   MessageKind,
+  NormalizedMcpToolResult,
   NormalizedMessage,
   ProviderCurrentActiveModel,
   ProviderModelsDefinition,
@@ -3269,4 +3271,379 @@ export function resolveStableNodeExecPath(
   }
 
   return execPath;
+}
+
+// ---------------------------
+
+//----------------- MCP TOOL RESULT NORMALIZATION ------------
+/**
+ * Built-in managed MCP tool names that some engines report without the
+ * `mcp__<server>__` prefix.
+ */
+const MANAGED_MCP_TOOL_NAMES = new Set([
+  'bot_profile_propose',
+  'bot_state_get',
+  'bot_state_patch',
+  'bot_memory_retain',
+  'bot_memory_recall',
+  'bot_memory_search',
+  'bot_memory_invalidate',
+  'bot_memory_rebuild',
+]);
+
+/** Allowed top-level keys on a standard MCP `CallToolResult` envelope. */
+const MCP_ENVELOPE_KEYS = new Set([
+  'content',
+  'structuredContent',
+  'structured_content',
+  'isError',
+  '_meta',
+]);
+
+const AUTO_APPROVED_GLOBAL_MANAGED_MCP_SERVERS = new Set([
+  'cloudcli-execution',
+  'cloudcli-scheduled-tasks',
+]);
+
+function isAutoApprovedManagedServerName(serverName: string): boolean {
+  if (serverName === 'cloudcli-bot') {
+    return true;
+  }
+  if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
+    return false;
+  }
+  return AUTO_APPROVED_GLOBAL_MANAGED_MCP_SERVERS.has(serverName);
+}
+
+/**
+ * Returns true when a tool name belongs to an MCP server call.
+ * Consumed by `message-unification`, `chat-session-writer`, and unit tests.
+ */
+export function isMcpToolName(toolName: string | null | undefined): boolean {
+  if (typeof toolName !== 'string' || !toolName) {
+    return false;
+  }
+  return toolName === 'call_mcp_tool' || toolName.startsWith('mcp__') || MANAGED_MCP_TOOL_NAMES.has(toolName);
+}
+
+/**
+ * Returns true when a tool call targets one of CloudCLI's server-managed MCP
+ * servers (`cloudcli-bot`, `cloudcli-execution`, `cloudcli-scheduled-tasks`).
+ * Those servers enforce their own server-side auth and isolation boundaries,
+ * so provider runtimes auto-approve their calls instead of prompting the user.
+ * When `CLOUDCLI_DISABLE_MANAGED_MCP=1`, only session-scoped `cloudcli-bot`
+ * remains auto-approved so unmanaged global configs are never auto-approved.
+ *
+ * Consumers: Antigravity, Claude, and ZCode runtime permission bridges, plus
+ * unit tests.
+ */
+export function isAutoApprovedManagedMcpTool(
+  toolName: string | null | undefined,
+  input?: unknown,
+): boolean {
+  if (typeof toolName !== 'string') {
+    return false;
+  }
+  const trimmed = toolName.trim();
+  if (!trimmed) {
+    return false;
+  }
+  if (MANAGED_MCP_TOOL_NAMES.has(trimmed)) {
+    return true;
+  }
+  if (trimmed.startsWith('mcp__')) {
+    const serverName = trimmed.split('__')[1];
+    return Boolean(serverName && isAutoApprovedManagedServerName(serverName));
+  }
+  if (trimmed === 'call_mcp_tool' && input && typeof input === 'object' && !Array.isArray(input)) {
+    const record = input as Record<string, unknown>;
+    const serverName = typeof record.ServerName === 'string'
+      ? record.ServerName.trim()
+      : typeof record.serverName === 'string'
+        ? record.serverName.trim()
+        : '';
+    return Boolean(serverName && isAutoApprovedManagedServerName(serverName));
+  }
+  return false;
+}
+
+function sortMcpJsonKeys(_key: string, value: unknown): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+}
+
+function containsMcpJsonNumber(value: unknown): boolean {
+  if (typeof value === 'number') {
+    return true;
+  }
+  return value !== null && typeof value === 'object' && Object.values(value).some(containsMcpJsonNumber);
+}
+
+function tryParseMcpJson(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+}
+
+function tryParseMcpJsonObject(raw: string): AnyRecord | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) {
+    return null;
+  }
+  try {
+    return readObjectRecord(JSON.parse(trimmed));
+  } catch {
+    return null;
+  }
+}
+
+function isPureMcpTextBlock(block: unknown): block is { type: 'text'; text: string } {
+  const record = readObjectRecord(block);
+  if (!record || record.type !== 'text' || typeof record.text !== 'string') {
+    return false;
+  }
+  return Object.keys(record).every((key) => key === 'type' || key === 'text' || record[key] == null);
+}
+
+function isMcpCallToolResultEnvelope(record: AnyRecord): boolean {
+  const nonNullKeys = Object.keys(record).filter((key) => record[key] != null);
+  if (nonNullKeys.length === 0) {
+    return false;
+  }
+  if (!nonNullKeys.every((key) => MCP_ENVELOPE_KEYS.has(key))) {
+    return false;
+  }
+  return (
+    Array.isArray(record.content)
+    || record.structuredContent != null
+    || record.structured_content != null
+    || typeof record.isError === 'boolean'
+  );
+}
+
+function mcpTextRepeatsStructured(text: string, structured: unknown): boolean {
+  const trimmed = text.trim();
+  if (trimmed === JSON.stringify(structured)) {
+    return true;
+  }
+  const parsedText = tryParseMcpJson(trimmed);
+  if (parsedText === undefined) {
+    return false;
+  }
+  if (containsMcpJsonNumber(parsedText) || containsMcpJsonNumber(structured)) {
+    return false;
+  }
+  return JSON.stringify(parsedText, sortMcpJsonKeys) === JSON.stringify(structured, sortMcpJsonKeys);
+}
+
+function normalizeMcpValue(
+  rawValue: unknown,
+  isError: boolean,
+  existingToolUseResult: unknown,
+  depth: number,
+): NormalizedMcpToolResult {
+  if (rawValue == null) {
+    return {
+      content: '',
+      isError,
+      ...(existingToolUseResult !== undefined ? { toolUseResult: existingToolUseResult } : {}),
+    };
+  }
+
+  const rawString = typeof rawValue === 'string' ? rawValue : JSON.stringify(rawValue);
+  const candidate = typeof rawValue === 'string' ? tryParseMcpJson(rawValue) : rawValue;
+
+  if (Array.isArray(candidate) && candidate.length > 0 && candidate.every(isPureMcpTextBlock)) {
+    const joinedText = candidate.map((block) => block.text).join('\n');
+    if (depth < 2) {
+      const inner = tryParseMcpJson(joinedText);
+      const innerRecord = readObjectRecord(inner);
+      if (innerRecord && isMcpCallToolResultEnvelope(innerRecord)) {
+        return normalizeMcpValue(innerRecord, isError, existingToolUseResult, depth + 1);
+      }
+    }
+    const structured = existingToolUseResult !== undefined
+      ? existingToolUseResult
+      : tryParseMcpJsonObject(joinedText) ?? undefined;
+    return {
+      content: joinedText,
+      isError,
+      ...(structured !== undefined ? { toolUseResult: structured } : {}),
+    };
+  }
+
+  const record = readObjectRecord(candidate);
+  if (record && isMcpCallToolResultEnvelope(record)) {
+    const mergedIsError = isError || record.isError === true;
+    const structuredRaw = record.structuredContent ?? record.structured_content;
+    const hasStructured = structuredRaw != null;
+    const hasMeta = record._meta != null;
+
+    if (Array.isArray(record.content) && record.content.length > 0) {
+      const allPureText = record.content.every(isPureMcpTextBlock);
+      if (allPureText) {
+        const joinedText = record.content.map((block) => block.text).join('\n');
+        if (!hasStructured && !hasMeta && depth < 2) {
+          const inner = tryParseMcpJson(joinedText);
+          const innerRecord = readObjectRecord(inner);
+          if (innerRecord && isMcpCallToolResultEnvelope(innerRecord)) {
+            return normalizeMcpValue(innerRecord, mergedIsError, existingToolUseResult, depth + 1);
+          }
+        }
+        const resolvedStructured = existingToolUseResult !== undefined
+          ? existingToolUseResult
+          : hasStructured
+            ? structuredRaw
+            : tryParseMcpJsonObject(joinedText) ?? undefined;
+        const canFlattenText = !hasMeta && (!hasStructured || mcpTextRepeatsStructured(joinedText, structuredRaw));
+        return {
+          content: canFlattenText ? joinedText : rawString,
+          isError: mergedIsError,
+          ...(resolvedStructured !== undefined ? { toolUseResult: resolvedStructured } : {}),
+        };
+      }
+
+      const resolvedStructured = existingToolUseResult !== undefined
+        ? existingToolUseResult
+        : hasStructured
+          ? structuredRaw
+          : undefined;
+      return {
+        content: rawString,
+        isError: mergedIsError,
+        ...(resolvedStructured !== undefined ? { toolUseResult: resolvedStructured } : {}),
+      };
+    }
+
+    if (hasStructured) {
+      const resolvedStructured = existingToolUseResult !== undefined ? existingToolUseResult : structuredRaw;
+      const fallbackContent = typeof record.content === 'string' && record.content
+        ? record.content
+        : JSON.stringify(structuredRaw);
+      return {
+        content: hasMeta ? rawString : fallbackContent,
+        isError: mergedIsError,
+        ...(resolvedStructured !== undefined ? { toolUseResult: resolvedStructured } : {}),
+      };
+    }
+
+    return {
+      content: typeof record.content === 'string' ? record.content : rawString,
+      isError: mergedIsError,
+      ...(existingToolUseResult !== undefined ? { toolUseResult: existingToolUseResult } : {}),
+    };
+  }
+
+  if (record && existingToolUseResult === undefined) {
+    return {
+      content: rawString,
+      isError,
+      toolUseResult: record,
+    };
+  }
+
+  return {
+    content: rawString,
+    isError,
+    ...(existingToolUseResult !== undefined ? { toolUseResult: existingToolUseResult } : {}),
+  };
+}
+
+/**
+ * Unwraps engine-specific MCP `toolResult` envelopes (Codex `{ content, structuredContent }`,
+ * Claude/ZCode `[{ type: 'text', text }]`, or nested `isError: true` wrappers) into one
+ * canonical `{ content, isError, toolUseResult }` shape while remaining lossless for
+ * non-text blocks (inline images, resource links) and high-precision JSON numbers.
+ *
+ * Consumed by `codex-thread-items`, `message-unification`, `chat-session-writer`, and tests.
+ */
+export function normalizeMcpToolResult(
+  rawValue: unknown,
+  options: { isError?: boolean; existingToolUseResult?: unknown } = {},
+): NormalizedMcpToolResult {
+  return normalizeMcpValue(
+    rawValue,
+    Boolean(options.isError),
+    options.existingToolUseResult,
+    0,
+  );
+}
+
+// ---------------------------
+
+//----------------- BOT MEMORY TEXT NORMALIZATION ------------
+/**
+ * Normalizes a Bot semantic memory fact body into its canonical single-line lowercase key
+ * by stripping HTML comments (e.g. `<!-- mem:<recordId> -->`) and collapsing line breaks.
+ * Consumed by `bot-workspace.store.ts` and `bot-memory-manager.service.ts`.
+ */
+export function normalizeMemoryFactBody(content: string): string {
+  return content
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/\r?\n+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Returns true when a transcript message is compaction chrome (`msg.compact`),
+ * an engine-generated compaction summary (`msg.isCompactSummary`), or a user `/compact`
+ * slash command that must be excluded from incremental Bot memory distillation.
+ * Consumed by `bot-auto-consolidator.service.ts` and `bot-agent-extractor.service.ts`.
+ */
+export function isBotConsolidationCompactionNoise(msg: NormalizedMessage): boolean {
+  if (msg.compact || msg.isCompactSummary) {
+    return true;
+  }
+  if (msg.role === 'user' && (msg.kind === 'text' || !msg.kind)) {
+    const cleaned = stripBotContextEnvelopeText(String(msg.content ?? '')).trim();
+    if (/^\/compact(?:\s|$)/i.test(cleaned)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// ---------------------------
+
+//----------------- FILESYSTEM HELPERS ------------
+/**
+ * Extracts a string error code from an unknown thrown value (typically a Node.js
+ * `ErrnoException`), returning `undefined` when no non-nullish `code` property exists.
+ * Consumed by `server/index.ts` and `server/modules/database/runtime-lock.ts`.
+ */
+export function getErrorCode(error: unknown): string | undefined {
+  if (typeof error !== 'object' || error === null || !('code' in error)) {
+    return undefined;
+  }
+  const code = (error as { code?: unknown }).code;
+  return code === undefined || code === null ? undefined : String(code);
+}
+
+/**
+ * Checks whether `targetPath` exists on disk and is a directory.
+ * Returns `false` only for genuine absence (`ENOENT`, `ENOTDIR`) or non-directory targets;
+ * rethrows real filesystem errors (`EACCES`, `EIO`, `ELOOP`, etc.) so callers never silently
+ * mistake permission or I/O failures for an empty workspace.
+ * Consumed by `bot-memory-manager.service.ts`, `bot-workspace.store.ts`, `markdown-hybrid-index.service.ts`, and tests.
+ */
+export function isExistingDirectory(targetPath: string): boolean {
+  try {
+    return fs.statSync(targetPath).isDirectory();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return false;
+    }
+    throw error;
+  }
 }

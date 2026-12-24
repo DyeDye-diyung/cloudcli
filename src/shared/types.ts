@@ -22,6 +22,7 @@ import type {
   AnsweredQuestion,
   AsyncQuestion,
   BackgroundTaskStatus,
+  BotContextBadge,
   CompactionInfo,
   LiveTaskStatus,
   SubagentActivity,
@@ -77,6 +78,7 @@ export type {
   ApprovalNoteStatus,
   AsyncQuestion,
   BackgroundTaskStatus,
+  BotContextBadge,
   CompactionInfo,
   GatewayEventKind,
   LiveTaskStatus,
@@ -248,6 +250,8 @@ export type ScheduledJob = {
   nextRunAt: string;
   lastRunAt: string | null;
   lastStatus: ScheduledJobStatus | null;
+  /** Owning project Bot id when bound to a Bot; null for plain scheduled jobs. */
+  botId?: string | null;
   createdAt: string;
 };
 
@@ -262,6 +266,59 @@ export type ScheduledJobRun = {
   error: string | null;
   startedAt: string;
   finishedAt: string | null;
+};
+
+/** Form submission payload emitted by `ScheduledJobForm` and consumed by `ScheduledJobsPanel`. */
+export type ScheduledJobFormInput = {
+  name: string;
+  prompt: string;
+  provider: LLMProvider;
+  sessionMode: 'reuse' | 'new';
+  /** Only set for `reuse` jobs; `null` creates and binds a fresh session on first run. */
+  sessionId?: string | null;
+  options: ScheduledJob['options'];
+  /** Set for a recurring job; `runAt` is set instead for a one-off. */
+  cronExpression?: string;
+  runAt?: string;
+  timezone: string;
+  /** Only sent for a `reuse` job; `null` turns rotation off. */
+  rotateAfterDays?: number | null;
+};
+
+/** Request payload for `POST /api/scheduled-jobs`, shared by `api.scheduledJobs.create` and `useScheduledJobs`. */
+export type ScheduledJobCreatePayload = {
+  name: string;
+  prompt: string;
+  sessionMode: 'reuse' | 'new';
+  sessionId?: string;
+  botId?: string;
+  /** Reuse jobs only; omitted or null never rotates. */
+  rotateAfterDays?: number | null;
+  provider?: string;
+  projectPath?: string;
+  options?: unknown;
+  /** A cron expression, or `runAt` for a one-off — exactly one of the two. */
+  cronExpression?: string;
+  runAt?: string;
+  timezone: string;
+};
+
+/** Partial patch payload for `PATCH /api/scheduled-jobs/:id`, shared by `api.scheduledJobs.update` and `useScheduledJobs`. */
+export type ScheduledJobUpdatePayload = {
+  name?: string;
+  /** Ignored when bound to an existing session; allowed for `new` and unbound `reuse` jobs. */
+  provider?: string;
+  prompt?: string;
+  options?: unknown;
+  cronExpression?: string;
+  timezone?: string;
+  /** ISO instant to re-arm as a one-off; null returns the job to its cron. */
+  runAt?: string | null;
+  sessionMode?: 'reuse' | 'new';
+  sessionId?: string | null;
+  /** Reuse jobs only; null turns rotation off. */
+  rotateAfterDays?: number | null;
+  enabled?: boolean;
 };
 
 /** A single conversation inside a project, as returned by the sessions API and rendered in the sidebar and chat. */
@@ -301,6 +358,8 @@ export type ProjectSession = {
   forkAncestors?: ProjectSession[];
   // Cross-engine coordinator session id when this session is an orchestrated worker.
   orchestrationParentSessionId?: string | null;
+  // Owning project Bot id when this session belongs to a Bot; null for plain sessions.
+  botId?: string | null;
   [key: string]: unknown;
 }
 
@@ -339,9 +398,6 @@ export type ReleaseInfo = {
   htmlUrl: string;
   publishedAt: string;
 };
-
-/** How this CloudCLI install was obtained; decides whether the UI offers a self-update action. */
-export type InstallMode = 'git' | 'npm';
 
 // ---------------------------
 
@@ -635,6 +691,8 @@ export type ChatMessage = {
   asyncQuestions?: AsyncQuestion[];
   /** User rows: the questions this turn answers, as the provider read them off the reply. */
   answeredQuestions?: AnsweredQuestion[];
+  /** User rows: Bot context badge stripped from the `[CloudCLI Bot Context]` envelope on the server. */
+  botContextBadge?: BotContextBadge;
 }
 
 /** The user's locally persisted Claude preferences (default permission mode and allowed/disallowed tool lists, plus project sort order) read from and written back to browser storage. */
@@ -1523,7 +1581,7 @@ export type AgentContext = {
 };
 
 /** Identifier of a top-level section in the settings dialog; use it whenever a tab is stored, compared or requested so deep links, the sidebar and the command palette all agree on the same set of names. */
-export type SettingsMainTab = 'agents' | 'sessions' | 'appearance' | 'git' | 'api' | 'voice' | 'browser' | 'scheduled' | 'executions' | 'notifications' | 'plugins' | 'diagnostics' | 'about';
+export type SettingsMainTab = 'agents' | 'bots' | 'sessions' | 'appearance' | 'git' | 'api' | 'voice' | 'browser' | 'scheduled' | 'executions' | 'notifications' | 'plugins' | 'diagnostics' | 'about';
 
 /** The coding-agent CLI a settings screen is configuring, aliasing LLMProvider so agent-scoped settings read as being about an agent rather than a chat model. */
 export type AgentProvider = LLMProvider;
@@ -1704,6 +1762,21 @@ export type SidebarProjectListProps = SessionRowActions & {
   t: TFunction;
 };
 
+/** Active panel tab inside the sidebar's global Tasks Hub dialog (`scheduled` or `executions`). */
+export type SidebarTasksHubTab = 'scheduled' | 'executions';
+
+/** Persistent Bots tab list data and view filters held by `useSidebarController` and consumed by `SidebarBotsList` so tab switches preserve state without re-showing the loading spinner. */
+export type SidebarBotsListState = {
+  bots: BotSummary[];
+  loading: boolean;
+  error: string | null;
+  reload: () => Promise<void>;
+  includeArchived: boolean;
+  onIncludeArchivedChange: (next: boolean) => void;
+  expandedBotIds: ReadonlySet<string>;
+  onExpandedBotIdsChange: (updater: (prev: Set<string>) => Set<string>) => void;
+};
+
 /**
  * The colour theme the user selected, persisted as the `theme` preference.
  *
@@ -1717,8 +1790,8 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 /** The ordering applied to the project list, either alphabetically by name or by most recent activity, persisted alongside the user's appearance settings. */
 export type ProjectSortOrder = 'name' | 'date';
 
-/** Which list the sidebar is currently showing: projects, conversation search results, running sessions or archived items. */
-export type SidebarSearchMode = 'projects' | 'conversations' | 'running' | 'archived';
+/** Which list the sidebar is currently showing: projects, bots, conversation search results, running sessions or archived items. */
+export type SidebarSearchMode = 'projects' | 'bots' | 'conversations' | 'running' | 'archived';
 
 /** A Project narrowed to the archived state so archived entries can be listed and restored without being mistaken for active projects. */
 export type ArchivedProjectListItem = Project & { isArchived: true };
@@ -1740,12 +1813,14 @@ export type ArchivedSessionListItem = {
   updatedAt: string | null;
   lastActivity: string | null;
   isProjectArchived: boolean;
+  /** Owning project Bot id when this session belongs to a Bot; null for plain sessions. */
+  botId?: string | null;
 };
 
 /** The subset of archived-session fields needed to render a recent-conversations row and reopen the session it points at. */
 export type RecentConversationListItem = Pick<
   ArchivedSessionListItem,
-  'sessionId' | 'provider' | 'projectId' | 'projectDisplayName' | 'sessionTitle' | 'lastActivity'
+  'sessionId' | 'provider' | 'projectId' | 'projectDisplayName' | 'sessionTitle' | 'lastActivity' | 'botId'
 > & {
   /** True when the user pinned the session; the feed lists pinned rows first. */
   isPinned?: boolean;
@@ -2160,6 +2235,199 @@ export type ExecutionSettings = {
   allowWorktreePostCreate: boolean;
   globalConcurrencyLimit: number;
   taskTimeoutSec: number;
+};
+
+// ---------------------------
+
+//----------------- MULTI-INSTANCE BOTS ------------
+
+/** Lifecycle state of a project-scoped Bot (`active` or read-only `archived`). */
+export type BotStatus = 'active' | 'archived';
+
+/** Coordinator providers eligible to back a project-scoped Bot. */
+export type BotCoordinatorProvider = 'zcode' | 'claude' | 'codex' | 'antigravity';
+
+/** Structured L1 working state (strictly capped at 2048 UTF-8 bytes serialized JSON). */
+export type BotWorkingState = {
+  activeGoals: string[];
+  blockers: string[];
+  nextWakeupNote: string;
+};
+
+/** Bot summary served by `/api/bots` list, detail, and mutation endpoints. */
+export type BotSummary = {
+  botId: string;
+  projectPath: string;
+  slug: string;
+  name: string;
+  avatar: string | null;
+  status: BotStatus;
+  defaultProvider: BotCoordinatorProvider;
+  defaultModel: string | null;
+  defaultEffort: string | null;
+  permissionMode: string;
+  soulPrompt: string;
+  workingState: BotWorkingState;
+  /** Optional I/O or format error reported when syncing workspace Markdown files failed for this Bot. */
+  workspaceSyncError?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  scheduledJobCount: number;
+  enabledScheduledJobCount: number;
+  activeSessionCount: number;
+  latestSessionId: string | null;
+};
+
+/** Memory retention tier in a Bot's append-only ledger (`L2` episodic vs `L3` semantic). */
+export type BotMemoryTier = 'episodic' | 'semantic';
+
+/** Structured category tagging each memory ledger entry. */
+export type BotMemoryCategory = 'observation' | 'experience' | 'decision' | 'preference';
+
+/** One inspectable memory record returned by `GET /api/bots/:botId/memory`. */
+export type BotMemoryInspectRecord = {
+  recordId: string;
+  tier: BotMemoryTier;
+  category: BotMemoryCategory;
+  content: string;
+  tags: string[];
+  importance: 1 | 2 | 3 | 4 | 5;
+  sourceSessionId?: string;
+  whenCondition?: string;
+  evidenceNote?: string;
+  supersedesRecordId?: string;
+  recordedAtMs: number;
+  invalidated: boolean;
+};
+
+/** Paginated memory response returned by `GET /api/bots/:botId/memory`. */
+export type BotMemoryListResponse = {
+  records: BotMemoryInspectRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+  hasMore: boolean;
+};
+
+/** Result returned by `POST /api/bots/:botId/sessions`. */
+export type OpenBotSessionResponse = {
+  sessionId: string;
+  provider: BotCoordinatorProvider;
+  projectPath: string;
+  sessionName: string;
+  botId: string;
+  permissionMode?: string;
+  reused: boolean;
+};
+
+/** Request body for `POST /api/bots`. */
+export type CreateBotPayload = {
+  projectPath: string;
+  slug?: string;
+  name: string;
+  avatar?: string | null;
+  defaultProvider?: BotCoordinatorProvider;
+  defaultModel?: string | null;
+  defaultEffort?: string | null;
+  permissionMode?: string;
+  allowUnattendedElevation?: boolean;
+  soulPrompt?: string;
+  workingState?: Partial<BotWorkingState>;
+};
+
+/** Request body for `PUT /api/bots/:botId`. */
+export type UpdateBotPayload = {
+  slug?: string;
+  name?: string;
+  avatar?: string | null;
+  defaultProvider?: BotCoordinatorProvider;
+  defaultModel?: string | null;
+  defaultEffort?: string | null;
+  permissionMode?: string;
+  allowUnattendedElevation?: boolean;
+  soulPrompt?: string;
+  workingState?: Partial<BotWorkingState>;
+};
+
+/** Request body for `PATCH /api/bots/:botId/working-state`. */
+export type BotPatchWorkingStatePayload = Partial<BotWorkingState>;
+
+/** Origin of the active Bot memory embedding configuration (`ui`, `disabled`, `env`, or `none`). */
+export type BotEmbeddingSettingsSource = 'ui' | 'disabled' | 'env' | 'none';
+
+/** Redacted view of Bot memory embedding settings returned by `/api/bots/settings/embedding`. */
+export type BotEmbeddingSettingsView = {
+  enabled: boolean;
+  endpointUrl: string;
+  model: string;
+  timeoutMs: number;
+  minVectorCosine: number;
+  hasApiKey: boolean;
+  apiKeyPreview: string;
+  source: BotEmbeddingSettingsSource;
+  envConfigured: boolean;
+};
+
+/** Mode selecting whether background Bot memory consolidation follows each Bot or uses a fixed engine. */
+export type BotConsolidationEngineMode = 'bot_default' | 'custom';
+
+/** Global Bot memory consolidation engine settings returned by `/api/bots/settings/consolidation`. */
+export type BotConsolidationSettingsView = {
+  mode: BotConsolidationEngineMode;
+  provider: BotCoordinatorProvider | null;
+  model: string | null;
+  effort: string | null;
+};
+
+/** Payload accepted by `PUT /api/bots/settings/consolidation`. */
+export type UpdateBotConsolidationSettingsPayload = {
+  mode: BotConsolidationEngineMode;
+  provider?: BotCoordinatorProvider | null;
+  model?: string | null;
+  effort?: string | null;
+};
+
+/** Payload accepted by `PUT /api/bots/settings/embedding`. */
+export type UpdateBotEmbeddingSettingsPayload = {
+  enabled: boolean;
+  endpointUrl: string;
+  model: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+  timeoutMs?: number;
+  minVectorCosine?: number;
+};
+
+/** Payload accepted by `POST /api/bots/settings/embedding/test`. */
+export type TestBotEmbeddingPayload = {
+  endpointUrl: string;
+  model: string;
+  apiKey?: string;
+  useStoredApiKey?: boolean;
+  timeoutMs?: number;
+};
+
+/** Connectivity probe result returned by `POST /api/bots/settings/embedding/test`. */
+export type TestBotEmbeddingResult = {
+  ok: boolean;
+  latencyMs: number;
+  model: string;
+  dimensions?: number;
+  error?: string;
+};
+
+/** Payload accepted by `POST /api/bots/settings/embedding/models`. */
+export type FetchBotEmbeddingModelsPayload = {
+  endpointUrl: string;
+  apiKey?: string;
+  useStoredApiKey?: boolean;
+  timeoutMs?: number;
+};
+
+/** Result returned by `POST /api/bots/settings/embedding/models`. */
+export type FetchBotEmbeddingModelsResult = {
+  models: string[];
+  modelsUrl: string;
 };
 
 // ---------------------------

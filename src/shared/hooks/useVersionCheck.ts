@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react';
 
 import { APP_VERSION, IS_CUSTOM_FORK_BUILD } from '@/shared/constants';
-import type { InstallMode, ReleaseInfo } from '@/shared/types';
+import type { ReleaseInfo } from '@/shared/types';
 
 /**
  * Compares the numeric `major.minor.patch` cores of two version strings.
@@ -34,8 +34,7 @@ export const useVersionCheck = (owner: string, repo: string) => {
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [latestVersion, setLatestVersion] = useState<string | null>(null);
   const [releaseInfo, setReleaseInfo] = useState<ReleaseInfo | null>(null);
-  const [installMode, setInstallMode] = useState<InstallMode>('git');
-  // Tracks whether the running server identifies itself as a custom-maintained fork build so the UI disables unsafe global npm self-updates.
+  // Tracks whether the running server identifies itself as a custom-maintained fork build so the UI displays the custom badge and local upgrade instructions.
   const [customBuild, setCustomBuild] = useState<boolean>(IS_CUSTOM_FORK_BUILD);
   const [runningVersion, setRunningVersion] = useState<string | null>(null);
   const [restartRequired, setRestartRequired] = useState(false);
@@ -45,9 +44,6 @@ export const useVersionCheck = (owner: string, repo: string) => {
       try {
         const response = await fetch('/health');
         const data = await response.json();
-        if (data.installMode === 'npm' || data.installMode === 'git') {
-          setInstallMode(data.installMode);
-        }
         if (typeof data.customBuild === 'boolean') {
           setCustomBuild(data.customBuild);
         }
@@ -60,8 +56,8 @@ export const useVersionCheck = (owner: string, repo: string) => {
           setRunningVersion(data.version);
           setRestartRequired(data.version !== APP_VERSION);
         }
-      } catch {
-        // Default to git / no restart hint on error
+      } catch (error) {
+        console.warn('Server version check failed:', error);
       }
     };
     fetchHealth();
@@ -107,5 +103,5 @@ export const useVersionCheck = (owner: string, repo: string) => {
     return () => clearInterval(interval);
   }, [owner, repo]);
 
-  return { updateAvailable, latestVersion, currentVersion: APP_VERSION, releaseInfo, installMode, customBuild, runningVersion, restartRequired };
+  return { updateAvailable, latestVersion, currentVersion: APP_VERSION, releaseInfo, customBuild, runningVersion, restartRequired };
 };

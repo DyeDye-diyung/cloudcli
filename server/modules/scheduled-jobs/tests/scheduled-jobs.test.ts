@@ -21,6 +21,7 @@ import {
   runScheduledJobNow,
 } from '@/modules/scheduled-jobs/services/scheduled-job-dispatcher.service.js';
 import { scheduledJobsService } from '@/modules/scheduled-jobs/services/scheduled-jobs.service.js';
+import { scheduledJobsSettingsService } from '@/modules/scheduled-jobs/services/scheduled-jobs-settings.service.js';
 import { chatRunRegistry } from '@/modules/websocket/index.js';
 
 const SESSION_ID = 'scheduled-job-session';
@@ -792,5 +793,539 @@ test('editing the schedule recomputes the next run', async () => {
     assert.equal(updated.timezone, 'Europe/Stockholm');
     assert.notEqual(updated.nextRunAt, before);
     assert.ok(new Date(updated.nextRunAt).getTime() > Date.now());
+  });
+});
+
+test('a hung scheduled run does not starve later polling ticks from claiming and running other due jobs', async (t) => {
+  t.mock.method(scheduledJobsSettingsService, 'isEnabled', () => true);
+
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const jobA = scheduledJobsService.create({
+      userId,
+      name: 'Hung job A',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'new',
+      prompt: 'HANG_JOB_A',
+      options: { permissionMode: 'default' },
+      cronExpression: undefined,
+      runAt: new Date(Date.now() + 60_000).toISOString(),
+      timezone: TIMEZONE,
+    });
+    // Backdate Job A so the initial poll tick claims it immediately.
+    scheduledJobsDb.update(userId, jobA.id, {
+      nextRunAt: new Date(Date.now() - 1_000),
+      runAt: new Date(Date.now() - 1_000),
+    });
+
+    let releaseJobA!: () => void;
+    let jobAStarted!: () => void;
+    const jobAStartedPromise = new Promise<void>((resolve) => {
+      jobAStarted = resolve;
+    });
+    const jobAGate = new Promise<void>((resolve) => {
+      releaseJobA = resolve;
+    });
+
+    const completedPrompts: string[] = [];
+    const runtime = {
+      hasRuntime: () => true,
+      run: async (_provider: string, command: string) => {
+        if (command === 'HANG_JOB_A') {
+          jobAStarted();
+          await jobAGate;
+        }
+        completedPrompts.push(command);
+      },
+      abort: async () => true,
+      resolveToolApproval: () => undefined,
+    } as never;
+
+    initializeScheduledJobDispatcher(runtime, { pollIntervalMs: 25 });
+    try {
+      await jobAStartedPromise;
+      assert.equal(scheduledJobsService.listRuns(userId, jobA.id)[0]?.status, 'running');
+
+      // While Job A is still parked, schedule Job B due now; the next poll tick must claim and run it.
+      const jobB = scheduledJobsService.create({
+        userId,
+        name: 'Fast job B',
+        provider: 'claude',
+        projectPath,
+        sessionId: undefined,
+        sessionMode: 'new',
+        prompt: 'FAST_JOB_B',
+        options: { permissionMode: 'bypassPermissions' },
+        cronExpression: undefined,
+        runAt: new Date(Date.now() + 60_000).toISOString(),
+        timezone: TIMEZONE,
+      });
+      scheduledJobsDb.update(userId, jobB.id, {
+        nextRunAt: new Date(Date.now() - 500),
+        runAt: new Date(Date.now() - 500),
+      });
+
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        if (scheduledJobsService.listRuns(userId, jobB.id)[0]?.status === 'succeeded') {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+
+      assert.equal(scheduledJobsService.listRuns(userId, jobB.id)[0]?.status, 'succeeded');
+      assert.equal(scheduledJobsDb.getById(userId, jobB.id)?.last_status, 'succeeded');
+      // Job A is still running when Job B has already completed.
+      assert.equal(scheduledJobsService.listRuns(userId, jobA.id)[0]?.status, 'running');
+      assert.deepEqual(completedPrompts, ['FAST_JOB_B']);
+
+      // Now release Job A and confirm it also settles cleanly.
+      releaseJobA();
+      for (let attempt = 0; attempt < 60; attempt += 1) {
+        if (scheduledJobsService.listRuns(userId, jobA.id)[0]?.status === 'succeeded') {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.equal(scheduledJobsService.listRuns(userId, jobA.id)[0]?.status, 'succeeded');
+      assert.deepEqual(completedPrompts, ['FAST_JOB_B', 'HANG_JOB_A']);
+    } finally {
+      releaseJobA();
+      closeScheduledJobDispatcher();
+    }
+  });
+});
+
+test('unattended scheduled runs auto-deny unanswered approval requests after timeout even when re-announced', async () => {
+  await withIsolatedDatabase(async (userId) => {
+    const previousTimeout = process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS;
+    process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS = '80';
+
+    try {
+      const job = createReuseJob(userId, {
+        options: { model: 'claude-opus-5', permissionMode: 'default' },
+      });
+
+      const decisions: Array<{ requestId: string; decision: { allow: boolean; message?: string } }> = [];
+      let resolveApprovalWait!: () => void;
+      const approvalWait = new Promise<void>((resolve) => {
+        resolveApprovalWait = resolve;
+      });
+
+      const runtime = {
+        hasRuntime: () => true,
+        run: async (
+          provider: string,
+          _command: string,
+          options: Record<string, unknown>,
+          writer: { send: (payload: unknown) => void },
+        ) => {
+          const sessionId = String(options.sessionId ?? SESSION_ID);
+          writer.send({
+            id: 'perm-1',
+            kind: 'permission_request',
+            requestId: 'req-unattended-1',
+            toolName: 'mcp__cloudcli-bot__bot_memory_retain',
+            input: {},
+            sessionId,
+            provider,
+            timestamp: new Date().toISOString(),
+          });
+          // Simulate an engine (such as ZCode) re-announcing the same requestId;
+          // this must NOT reset the unattended timeout deadline.
+          setTimeout(() => {
+            writer.send({
+              id: 'perm-1-reannounce',
+              kind: 'permission_request',
+              requestId: 'req-unattended-1',
+              toolName: 'mcp__cloudcli-bot__bot_memory_retain',
+              input: {},
+              sessionId,
+              provider,
+              timestamp: new Date().toISOString(),
+            });
+          }, 40);
+          await approvalWait;
+        },
+        abort: async () => true,
+        resolveToolApproval: (requestId: string, decision: { allow: boolean; message?: string }) => {
+          decisions.push({ requestId, decision });
+          resolveApprovalWait();
+        },
+      } as never;
+
+      const startedAt = Date.now();
+      await dispatchDueScheduledJobs(runtime, new Date(Date.now() + 120_000));
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(decisions.length, 1);
+      assert.equal(decisions[0]?.requestId, 'req-unattended-1');
+      assert.equal(decisions[0]?.decision.allow, false);
+      assert.match(decisions[0]?.decision.message ?? '', /timed out waiting for approval/i);
+      assert.match(decisions[0]?.decision.message ?? '', /bot_memory_retain/);
+      assert.ok(elapsedMs < 1_000, `expected unattended timeout to settle quickly, took ${elapsedMs}ms`);
+      assert.equal(scheduledJobsService.listRuns(userId, job.id)[0]?.status, 'succeeded');
+    } finally {
+      if (previousTimeout === undefined) {
+        delete process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS;
+      } else {
+        process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS = previousTimeout;
+      }
+    }
+  });
+});
+
+test('cancelling an approval before the unattended deadline prevents spurious auto-denial', async () => {
+  await withIsolatedDatabase(async (userId) => {
+    const previousTimeout = process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS;
+    process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS = '60';
+
+    try {
+      createReuseJob(userId, {
+        options: { model: 'claude-opus-5', permissionMode: 'default' },
+      });
+
+      const decisions: Array<{ requestId: string; decision: { allow: boolean } }> = [];
+      const runtime = {
+        hasRuntime: () => true,
+        run: async (
+          provider: string,
+          _command: string,
+          options: Record<string, unknown>,
+          writer: { send: (payload: unknown) => void },
+        ) => {
+          const sessionId = String(options.sessionId ?? SESSION_ID);
+          writer.send({
+            id: 'perm-cancel-1',
+            kind: 'permission_request',
+            requestId: 'req-cancelled-early',
+            toolName: 'Bash',
+            input: {},
+            sessionId,
+            provider,
+            timestamp: new Date().toISOString(),
+          });
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          writer.send({
+            id: 'perm-cancel-2',
+            kind: 'permission_cancelled',
+            requestId: 'req-cancelled-early',
+            sessionId,
+            provider,
+            timestamp: new Date().toISOString(),
+          });
+          // Stay in the turn past the 60ms timeout to verify the cancelled timer never fires.
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        },
+        abort: async () => true,
+        resolveToolApproval: (requestId: string, decision: { allow: boolean }) => {
+          decisions.push({ requestId, decision });
+        },
+      } as never;
+
+      await dispatchDueScheduledJobs(runtime, new Date(Date.now() + 120_000));
+      assert.deepEqual(decisions, []);
+    } finally {
+      if (previousTimeout === undefined) {
+        delete process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS;
+      } else {
+        process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS = previousTimeout;
+      }
+    }
+  });
+});
+
+test('an unbound reuse job creates and binds a session on its first run, then reuses it', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const job = scheduledJobsService.create({
+      userId,
+      name: 'Auto-reuse patrol',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'reuse',
+      rotateAfterDays: 7,
+      prompt: 'check docs',
+      options: { model: 'claude-sonnet-4', effort: 'high' },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+    assert.equal(job.sessionMode, 'reuse');
+    assert.equal(job.sessionId, null);
+    assert.equal(job.rotateAfterDays, 7);
+
+    const runs: RunCall[] = [];
+    const runtime = createRuntime(runs);
+    const first = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(first.job, first.runId, runtime);
+
+    const afterFirst = scheduledJobsDb.getById(userId, job.id);
+    assert.ok(afterFirst?.session_id, 'first run binds the newly created session');
+    const boundId = afterFirst.session_id;
+    const boundSession = sessionsDb.getSessionById(boundId);
+    assert.equal(boundSession?.model, 'claude-sonnet-4');
+    assert.equal(boundSession?.effort, 'high');
+
+    const second = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(second.job, second.runId, runtime);
+    const history = scheduledJobsService.listRuns(userId, job.id);
+    assert.equal(history.length, 2);
+    assert.equal(history[0].sessionId, boundId);
+    assert.equal(history[1].sessionId, boundId);
+  });
+});
+
+test('editing a job can switch between new and reuse modes and unbind a reuse session', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const job = scheduledJobsService.create({
+      userId,
+      name: 'Switchable job',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'new',
+      prompt: 'audit',
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+
+    const toAutoReuse = scheduledJobsService.update(userId, job.id, {
+      sessionMode: 'reuse',
+      sessionId: null,
+      rotateAfterDays: 14,
+    });
+    assert.equal(toAutoReuse.sessionMode, 'reuse');
+    assert.equal(toAutoReuse.sessionId, null);
+    assert.equal(toAutoReuse.rotateAfterDays, 14);
+
+    const toBoundReuse = scheduledJobsService.update(userId, job.id, {
+      sessionId: SESSION_ID,
+    });
+    assert.equal(toBoundReuse.sessionMode, 'reuse');
+    assert.equal(toBoundReuse.sessionId, SESSION_ID);
+
+    const unbound = scheduledJobsService.update(userId, job.id, {
+      sessionId: null,
+    });
+    assert.equal(unbound.sessionMode, 'reuse');
+    assert.equal(unbound.sessionId, null);
+
+    const backToNew = scheduledJobsService.update(userId, job.id, {
+      sessionMode: 'new',
+    });
+    assert.equal(backToNew.sessionMode, 'new');
+    assert.equal(backToNew.sessionId, null);
+    assert.equal(backToNew.rotateAfterDays, null);
+  });
+});
+
+test('P1-1 & P2-3: rebinding a Claude job to an existing Codex session preserves target model/effort and falls back unsupported permissionMode', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const codexSessionId = 'codex-target-session';
+    sessionsDb.createAppSession(codexSessionId, 'codex', projectPath, 'Codex target');
+    sessionsDb.setSessionModel(codexSessionId, 'gpt-5.4');
+    sessionsDb.setSessionEffort(codexSessionId, 'low');
+
+    const job = scheduledJobsService.create({
+      userId,
+      name: 'Cross-engine rebind job',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'new',
+      prompt: 'run review',
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto' },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+    assert.equal(job.options.permissionMode, 'auto');
+
+    // Rebind to Codex session while stale Claude model/effort/permissionMode remain in options.
+    const rebound = scheduledJobsService.update(userId, job.id, {
+      sessionMode: 'reuse',
+      sessionId: codexSessionId,
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto' },
+    });
+    assert.equal(rebound.provider, 'codex');
+    assert.equal(rebound.sessionId, codexSessionId);
+    assert.equal('model' in rebound.options, false);
+    assert.equal('effort' in rebound.options, false);
+    assert.equal(rebound.options.permissionMode, 'default');
+
+    // Even if stale options existed directly in DB, dispatcher must not overwrite the bound session's model/effort.
+    scheduledJobsDb.update(userId, job.id, {
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'default' },
+    });
+
+    const runs: RunCall[] = [];
+    const runtime = createRuntime(runs);
+    const manual = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(manual.job, manual.runId, runtime);
+
+    assert.equal(runs.length, 1);
+    assert.equal(runs[0].provider, 'codex');
+    assert.equal(runs[0].options.model, undefined);
+    assert.equal(runs[0].options.effort, undefined);
+    const afterRun = sessionsDb.getSessionById(codexSessionId);
+    assert.equal(afterRun?.model, 'gpt-5.4');
+    assert.equal(afterRun?.effort, 'low');
+  });
+});
+
+test('P1-1: subsequent runs of an auto-created reuse session never overwrite a user-switched model or effort', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const job = scheduledJobsService.create({
+      userId,
+      name: 'Auto-reuse model preservation',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'reuse',
+      prompt: 'daily check',
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'bypassPermissions' },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+
+    const runs: RunCall[] = [];
+    const runtime = createRuntime(runs);
+
+    // First run auto-creates and seeds the session with claude-sonnet-4 / high.
+    const first = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(first.job, first.runId, runtime);
+    const boundId = scheduledJobsDb.getById(userId, job.id)?.session_id;
+    assert.ok(boundId);
+    assert.equal(sessionsDb.getSessionById(boundId)?.model, 'claude-sonnet-4');
+    assert.equal(sessionsDb.getSessionById(boundId)?.effort, 'high');
+
+    // User manually switches the bound conversation to a different model and effort.
+    sessionsDb.setSessionModel(boundId, 'claude-opus-5');
+    sessionsDb.setSessionEffort(boundId, 'low');
+
+    // Second run must respect the user's switch instead of reverting to claude-sonnet-4 / high.
+    const second = scheduledJobsService.requestManualRun(userId, job.id);
+    await executeScheduledJobRun(second.job, second.runId, runtime);
+
+    const afterSecond = sessionsDb.getSessionById(boundId);
+    assert.equal(afterSecond?.model, 'claude-opus-5');
+    assert.equal(afterSecond?.effort, 'low');
+    assert.equal(runs[1]?.options.model, undefined);
+    assert.equal(runs[1]?.options.effort, undefined);
+  });
+});
+
+test('editing an unbound job can switch provider, clearing stale model/effort and falling back unsupported permissionMode', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const newJob = scheduledJobsService.create({
+      userId,
+      name: 'New-mode engine switch',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'new',
+      prompt: 'audit',
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto', keepFlag: true },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+
+    // Switching provider without passing options drops stale model/effort and sanitizes permissionMode.
+    const switchedNew = scheduledJobsService.update(userId, newJob.id, { provider: 'codex' });
+    assert.equal(switchedNew.provider, 'codex');
+    assert.equal('model' in switchedNew.options, false);
+    assert.equal('effort' in switchedNew.options, false);
+    assert.equal(switchedNew.options.permissionMode, 'default');
+    assert.equal(switchedNew.options.keepFlag, true);
+
+    // Passing explicit options alongside provider preserves the new engine's model/effort.
+    const autoReuseJob = scheduledJobsService.create({
+      userId,
+      name: 'Unbound reuse engine switch',
+      provider: 'claude',
+      projectPath,
+      sessionId: undefined,
+      sessionMode: 'reuse',
+      prompt: 'patrol',
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto' },
+      cronExpression: CRON_EVERY_MINUTE,
+      timezone: TIMEZONE,
+    });
+    const switchedAutoReuse = scheduledJobsService.update(userId, autoReuseJob.id, {
+      provider: 'codex',
+      options: { model: 'gpt-5.4', effort: 'low', permissionMode: 'auto' },
+    });
+    assert.equal(switchedAutoReuse.provider, 'codex');
+    assert.equal(switchedAutoReuse.options.model, 'gpt-5.4');
+    assert.equal(switchedAutoReuse.options.effort, 'low');
+    assert.equal(switchedAutoReuse.options.permissionMode, 'default');
+
+    // Invalid provider is rejected.
+    assert.throws(
+      () => scheduledJobsService.update(userId, newJob.id, { provider: 'nope' }),
+      (error: Error & { code?: string }) => error.code === 'PROVIDER_NOT_AVAILABLE',
+    );
+  });
+});
+
+test('editing a bound reuse job rejects mismatched provider, allows matching provider, and allows switching after unbinding', async () => {
+  await withIsolatedDatabase(async (userId, projectPath) => {
+    const codexSessionId = 'codex-bound-session';
+    sessionsDb.createAppSession(codexSessionId, 'codex', projectPath, 'Codex bound');
+
+    const job = createReuseJob(userId, {
+      options: { model: 'claude-sonnet-4', effort: 'high', permissionMode: 'auto' },
+    });
+
+    // Keeping the bound Claude session and passing Codex fails with 400.
+    assert.throws(
+      () => scheduledJobsService.update(userId, job.id, { provider: 'codex' }),
+      (error: Error & { code?: string; statusCode?: number }) => (
+        error.code === 'INVALID_SCHEDULED_JOB' && error.statusCode === 400
+      ),
+    );
+
+    // Passing the same provider as the bound session is accepted.
+    const sameProvider = scheduledJobsService.update(userId, job.id, { provider: 'claude' });
+    assert.equal(sameProvider.provider, 'claude');
+
+    // Rebinding to a Codex session while passing mismatched provider 'claude' fails.
+    assert.throws(
+      () => scheduledJobsService.update(userId, job.id, {
+        sessionId: codexSessionId,
+        provider: 'claude',
+      }),
+      (error: Error & { code?: string; statusCode?: number }) => (
+        error.code === 'INVALID_SCHEDULED_JOB' && error.statusCode === 400
+      ),
+    );
+
+    // Rebinding to a Codex session with matching provider 'codex' succeeds.
+    const reboundMatching = scheduledJobsService.update(userId, job.id, {
+      sessionId: codexSessionId,
+      provider: 'codex',
+    });
+    assert.equal(reboundMatching.provider, 'codex');
+    assert.equal(reboundMatching.sessionId, codexSessionId);
+
+    // Explicitly unbinding (sessionId: null) while switching provider succeeds and clears stale model/effort.
+    const unboundSwitch = scheduledJobsService.update(userId, job.id, {
+      sessionId: null,
+      provider: 'opencode',
+    });
+    assert.equal(unboundSwitch.sessionMode, 'reuse');
+    assert.equal(unboundSwitch.sessionId, null);
+    assert.equal(unboundSwitch.provider, 'opencode');
+    assert.equal('model' in unboundSwitch.options, false);
+    assert.equal('effort' in unboundSwitch.options, false);
+
+    // Switching back to bound Claude and then to 'new' with provider 'codex' also succeeds.
+    scheduledJobsService.update(userId, job.id, { sessionId: SESSION_ID });
+    const toNewSwitch = scheduledJobsService.update(userId, job.id, {
+      sessionMode: 'new',
+      provider: 'codex',
+    });
+    assert.equal(toNewSwitch.sessionMode, 'new');
+    assert.equal(toNewSwitch.sessionId, null);
+    assert.equal(toNewSwitch.provider, 'codex');
   });
 });

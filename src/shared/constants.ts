@@ -95,6 +95,7 @@ type SettingsMainTabMeta = {
  */
 export const SETTINGS_MAIN_TABS: SettingsMainTabMeta[] = [
   { id: 'agents', label: 'Agents', keywords: 'agents subagents claude code', icon: Bot },
+  { id: 'bots', label: 'Bot Memory', keywords: 'bots memory embedding vector semantic omlx ollama', icon: Bot },
   { id: 'appearance', label: 'Appearance', keywords: 'appearance theme dark light language', icon: Palette },
   { id: 'git', label: 'Git', keywords: 'git github commits', icon: GitBranch },
   { id: 'api', label: 'API Tokens', keywords: 'api tokens auth keys', icon: KeyRound },
@@ -128,6 +129,17 @@ export const DEPTH_TIER_DEFAULTS: Record<string, string> = {
   high: 'High',
   xhigh: 'Xhigh',
   max: 'Max',
+};
+
+/**
+ * Fallback display labels for non-depth effort mode strings (e.g. `ultra`, `thinking`).
+ * Shared across `BotFormModal` and `BotConsolidationSettingsSection`.
+ */
+export const EFFORT_MODE_TITLES: Record<string, string> = {
+  ultra: 'Ultra',
+  ultracode: 'Ultracode',
+  persistent: 'Persistent',
+  thinking: 'Thinking',
 };
 
 // ---------------------------
@@ -321,3 +333,22 @@ export const PLUGIN_TRANSLATION_KEYS = {
   'glm-usage': 'glmUsagePlugin',
   'agent-monitor': 'agentMonitorPlugin',
 } as const;
+
+// ---------------------------
+
+//----------------- MULTI-INSTANCE BOTS ------------
+
+/** Strict UTF-8 serialized JSON byte ceiling for a Bot's L1 working state (matches backend `BOT_WORKING_STATE_MAX_BYTES`). */
+export const BOT_WORKING_STATE_MAX_BYTES = 2048;
+
+/** Maximum character length for a Bot's L0 `soulPrompt` (matches backend `BOT_SOUL_PROMPT_MAX_CHARS`). */
+export const BOT_SOUL_PROMPT_MAX_CHARS = 8000;
+
+/** Ordered list of Coordinator providers supported for project-scoped Bots. */
+export const BOT_COORDINATOR_PROVIDERS = ['zcode', 'claude', 'codex', 'antigravity'] as const;
+
+/** Custom browser event dispatched whenever a Bot is created, updated, archived, restored, or its L1 state changes. */
+export const BOTS_CHANGED_EVENT = 'cloudcli:bots-changed';
+
+/** Custom browser event dispatched (e.g. from CommandPalette) to open the sidebar's global Tasks Hub dialog. */
+export const OPEN_TASKS_HUB_EVENT = 'cloudcli:open-tasks-hub';

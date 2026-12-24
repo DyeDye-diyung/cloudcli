@@ -1,5 +1,6 @@
 import type { AnyRecord, NormalizedMessage } from '@/shared/types.js';
-import { readObjectRecord } from '@/shared/utils.js';
+import { stripBotContextEnvelope } from '@/shared/bot-context-envelope.js';
+import { isMcpToolName, normalizeMcpToolResult, readObjectRecord } from '@/shared/utils.js';
 
 import { isToolResultMessage, isToolUseMessage } from '../../shared/protocol/messageNarrowing.js';
 
@@ -392,6 +393,15 @@ export function prepareTranscriptMessages(messages: NormalizedMessage[]): Normal
   const checklist = new ChecklistState();
 
   for (const message of messages) {
+    if (message.kind === 'text' && message.role === 'user' && typeof message.content === 'string') {
+      const stripped = stripBotContextEnvelope(message.content);
+      if (stripped) {
+        message.content = stripped.strippedText;
+        message.botContextBadge = stripped.badge;
+      }
+      continue;
+    }
+
     if (message.kind !== 'tool_use' || !message.toolName) {
       continue;
     }
@@ -405,6 +415,21 @@ export function prepareTranscriptMessages(messages: NormalizedMessage[]): Normal
       checklist.applyTaskCall(message);
       message.toolName = CHECKLIST_TOOL;
       message.toolInput = { todos: checklist.snapshot() };
+    }
+
+    // Unwrap engine-specific MCP toolResult envelopes before `capToolResult` so
+    // history reads across all engines present one uniform `{ content, isError, toolUseResult }`.
+    if (isMcpToolName(message.toolName) && message.toolResult) {
+      const normalized = normalizeMcpToolResult(message.toolResult.content, {
+        isError: message.toolResult.isError,
+        existingToolUseResult: message.toolResult.toolUseResult,
+      });
+      message.toolResult = {
+        ...message.toolResult,
+        content: normalized.content,
+        isError: normalized.isError,
+        ...(normalized.toolUseResult !== undefined ? { toolUseResult: normalized.toolUseResult } : {}),
+      };
     }
   }
 

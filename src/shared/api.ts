@@ -1,4 +1,9 @@
-import type { SignedMediaRequest, PathExistenceRequest } from '@/shared/types';
+import type {
+  PathExistenceRequest,
+  ScheduledJobCreatePayload,
+  ScheduledJobUpdatePayload,
+  SignedMediaRequest,
+} from '@/shared/types';
 import {
   expireAuthSession,
   getStoredAuthToken,
@@ -8,6 +13,26 @@ import { collectStoredOutputAssets, IS_PLATFORM } from '@/shared/utils';
 import { readVoiceConfig, voiceConfigHeaders } from '@/shared/voiceConfig';
 
 export { expireAuthSession, isAuthTokenExpired, TOKEN_EXPIRY_SKEW_MS } from '@/shared/authToken';
+
+type ApiEnvelope<T> = {
+  success?: boolean;
+  data?: T;
+  error?: { message?: string };
+};
+
+/** Settings uses this to unwrap Bot API responses and report server errors. */
+export async function readApiPayload<T>(response: Response, fallbackMessage: string): Promise<T> {
+  let payload: ApiEnvelope<T> | null;
+  try {
+    payload = await response.json();
+  } catch (cause) {
+    throw Object.assign(new Error(fallbackMessage), { cause });
+  }
+  if (!response.ok || !payload || payload.success === false || !payload.data) {
+    throw new Error(payload?.error?.message || fallbackMessage);
+  }
+  return payload.data;
+}
 
 // Headers are a plain record rather than the full `HeadersInit` union so the
 // defaults below can be merged with a caller's headers by spreading.
@@ -395,37 +420,10 @@ export const api = {
   // cron expression, or a one-off at runAt — into a bound session or a fresh
   // one per run.
   scheduledJobs: {
-    list: (filter: { projectPath?: string; sessionId?: string } = {}) =>
-      get(`/api/scheduled-jobs${query({ projectPath: filter.projectPath, sessionId: filter.sessionId })}`),
-    create: (body: {
-      name: string;
-      prompt: string;
-      sessionMode: 'reuse' | 'new';
-      sessionId?: string;
-      /** Reuse jobs only; omitted or null never rotates. */
-      rotateAfterDays?: number | null;
-      provider?: string;
-      projectPath?: string;
-      options?: unknown;
-      cronExpression?: string;
-      /** ISO instant for a one-off task; mutually exclusive with cronExpression. */
-      runAt?: string;
-      timezone: string;
-    }) => post('/api/scheduled-jobs', body),
-    update: (id: string, body: {
-      name?: string;
-      prompt?: string;
-      options?: unknown;
-      cronExpression?: string;
-      timezone?: string;
-      /** ISO instant to re-arm as a one-off; null returns the job to its cron. */
-      runAt?: string | null;
-      sessionMode?: 'reuse' | 'new';
-      sessionId?: string;
-      /** Reuse jobs only; null turns rotation off. */
-      rotateAfterDays?: number | null;
-      enabled?: boolean;
-    }) => patch(`/api/scheduled-jobs/${encodeURIComponent(id)}`, body),
+    list: (filter: { projectPath?: string; sessionId?: string; botId?: string } = {}) =>
+      get(`/api/scheduled-jobs${query({ projectPath: filter.projectPath, sessionId: filter.sessionId, botId: filter.botId })}`),
+    create: (body: ScheduledJobCreatePayload) => post('/api/scheduled-jobs', body),
+    update: (id: string, body: ScheduledJobUpdatePayload) => patch(`/api/scheduled-jobs/${encodeURIComponent(id)}`, body),
     remove: (id: string) => del(`/api/scheduled-jobs/${encodeURIComponent(id)}`),
     runNow: (id: string) => post(`/api/scheduled-jobs/${encodeURIComponent(id)}/run`),
     runs: (id: string) => get(`/api/scheduled-jobs/${encodeURIComponent(id)}/runs`),
@@ -435,6 +433,84 @@ export const api = {
     saveSettings: (settings: unknown) => put('/api/scheduled-jobs/settings', settings),
     status: () => get('/api/scheduled-jobs/status'),
     syncMcp: () => post('/api/scheduled-jobs/mcp/sync'),
+  },
+
+  // Multi-instance Bots control plane & per-Bot memory ledger (`/api/bots`)
+  bots: {
+    list: (filter: { projectPath?: string; includeArchived?: boolean } = {}, options: ApiRequestOptions = {}) =>
+      get(
+        `/api/bots${query({
+          projectPath: filter.projectPath,
+          includeArchived: filter.includeArchived ? 'true' : undefined,
+        })}`,
+        options,
+      ),
+    get: (botId: string, options: ApiRequestOptions = {}) =>
+      get(`/api/bots/${encodeURIComponent(botId)}`, options),
+    create: (body: Record<string, unknown>) =>
+      post('/api/bots', body),
+    update: (botId: string, body: Record<string, unknown>) =>
+      put(`/api/bots/${encodeURIComponent(botId)}`, body),
+    patchWorkingState: (botId: string, body: Record<string, unknown>) =>
+      patch(`/api/bots/${encodeURIComponent(botId)}/working-state`, body),
+    resume: (botId: string) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/resume`),
+    archive: (botId: string) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/archive`),
+    delete: (botId: string, options: { cleanWorkspaceMeta?: boolean } = {}) =>
+      del(
+        `/api/bots/${encodeURIComponent(botId)}${query({
+          cleanWorkspaceMeta: options.cleanWorkspaceMeta ? 'true' : undefined,
+        })}`,
+      ),
+    openSession: (botId: string, body: { reuseLatest?: boolean; initialMessage?: string } = {}) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/sessions`, body),
+    listMemory: (
+      botId: string,
+      filter: {
+        query?: string;
+        tier?: string;
+        category?: string;
+        includeInvalidated?: boolean;
+        limit?: number;
+        offset?: number;
+      } = {},
+      options: ApiRequestOptions = {},
+    ) =>
+      get(
+        `/api/bots/${encodeURIComponent(botId)}/memory${query({
+          query: filter.query,
+          tier: filter.tier,
+          category: filter.category,
+          includeInvalidated: filter.includeInvalidated ? 'true' : undefined,
+          limit: filter.limit,
+          offset: filter.offset,
+        })}`,
+        options,
+      ),
+    invalidateMemory: (botId: string, recordId: string, opId?: string) =>
+      post(
+        `/api/bots/${encodeURIComponent(botId)}/memory/${encodeURIComponent(recordId)}/invalidate`,
+        opId ? { opId } : {},
+      ),
+    rebuildMemory: (botId: string) =>
+      post(`/api/bots/${encodeURIComponent(botId)}/memory/rebuild`),
+    getEmbeddingSettings: (options: ApiRequestOptions = {}) =>
+      get('/api/bots/settings/embedding', options),
+    updateEmbeddingSettings: (body: Record<string, unknown>) =>
+      put('/api/bots/settings/embedding', body),
+    resetEmbeddingSettings: () =>
+      del('/api/bots/settings/embedding'),
+    testEmbeddingSettings: (body: Record<string, unknown>) =>
+      post('/api/bots/settings/embedding/test', body),
+    fetchEmbeddingModels: (body: Record<string, unknown>) =>
+      post('/api/bots/settings/embedding/models', body),
+    getConsolidationSettings: (options: ApiRequestOptions = {}) =>
+      get('/api/bots/settings/consolidation', options),
+    updateConsolidationSettings: (body: Record<string, unknown>) =>
+      put('/api/bots/settings/consolidation', body),
+    resetConsolidationSettings: () =>
+      del('/api/bots/settings/consolidation'),
   },
 
   // Workspace file tree
@@ -893,7 +969,6 @@ export const api = {
   },
 
   system: {
-    update: () => post('/api/system/update'),
     // Whether the computer running the server is kept awake while agents work.
     keepAwake: () => get('/api/system/keep-awake'),
     saveKeepAwake: (enabled: boolean) => put('/api/system/keep-awake', { enabled }),

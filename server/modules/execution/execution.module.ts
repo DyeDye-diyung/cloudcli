@@ -49,6 +49,8 @@ export function createExecutionModule(overrides: {
   externalRoots?: string[];
   /** Injectable managed-MCP reconcile so tests never touch real engine configs. */
   syncManagedMcp?: () => Promise<unknown>;
+  /** Optional Bot-level busy predicate injected by `server/index.ts` so callbacks never preempt an active Bot turn. */
+  isBotBusy?: (sessionId: string) => boolean;
   onTasksChanged?: (coordinatorSessionId: string | null, taskId: string) => void;
 } = {}) {
   const runtime = overrides.runtime ?? providerRuntimeService;
@@ -69,7 +71,7 @@ export function createExecutionModule(overrides: {
   const getDispatcher = () => {
     if (dispatcherInstance) return dispatcherInstance;
     dispatcherInstance = createExecutionCallbackDispatcher({
-      isCoordinatorBusy: id => !getExecutionSettings().enabled || isSessionBusy(id),
+      isCoordinatorBusy: id => !getExecutionSettings().enabled || isSessionBusy(id) || (overrides.isBotBusy?.(id) ?? false),
       isCoordinatorArchivedOrMissing: (sessionId) => {
         const row = sessionsDb.getSessionById(sessionId);
         return !row || Boolean(row.isArchived);
@@ -81,6 +83,7 @@ export function createExecutionModule(overrides: {
           userId: input.userId,
           content: input.content,
           interruptActiveRun: false,
+          botRunSource: 'callback',
         },
         { runtime },
       ),
@@ -384,7 +387,7 @@ export function createExecutionModule(overrides: {
       dispatcherInstance?.stop();
       await kernelInstance?.shutdown();
     },
-    beforeInteractiveSend: (sessionId: string, prompt: string) => {
+    beforeInteractiveSend: (sessionId: string, prompt: string, requestedPermissionMode?: string) => {
       const run = chatRunRegistry.getRun(sessionId);
       return getKernel().beforeInteractiveSend(sessionId, prompt, async () => {
         if (!run || run.status !== 'running' || chatRunRegistry.getRun(sessionId) !== run) return false;
@@ -393,7 +396,7 @@ export function createExecutionModule(overrides: {
           chatRunRegistry.completeRunIfCurrent(run, { exitCode: 0, aborted: true, reason: 'client_abort' });
         }
         return accepted;
-      });
+      }, requestedPermissionMode);
     },
   };
 }

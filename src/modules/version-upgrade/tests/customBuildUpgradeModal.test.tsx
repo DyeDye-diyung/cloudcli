@@ -11,20 +11,19 @@ vi.mock('react-i18next', () => ({
 }));
 
 describe('VersionUpgradeModal custom fork build safeguards', () => {
-  it('shows custom build badge, reusable local upgrade command, and hides Update Now when customBuild is true', () => {
+  it('shows custom build badge and local staged upgrade command without offering web installation', () => {
     render(
       <VersionUpgradeModal
         isOpen
         onClose={() => undefined}
         releaseInfo={{
-          title: 'v2.33.0',
+          title: 'v2.37.1',
           body: 'Upstream release notes',
-          htmlUrl: 'https://github.com/iazrael/cloudcli/releases/tag/v2.33.0',
-          publishedAt: '2026-12-16T00:00:00Z',
+          htmlUrl: 'https://github.com/iazrael/cloudcli/releases/tag/v2.37.1',
+          publishedAt: '2026-12-23T00:00:00Z',
         }}
-        currentVersion="2.32.0"
-        latestVersion="2.33.0"
-        installMode="npm"
+        currentVersion="2.36.0"
+        latestVersion="2.37.1"
         customBuild
         updateAvailable
       />,
@@ -32,25 +31,25 @@ describe('VersionUpgradeModal custom fork build safeguards', () => {
 
     expect(screen.getByText('versionUpdate.customBuildBadge')).toBeTruthy();
     expect(screen.getByText('versionUpdate.customUpgradeTitle')).toBeTruthy();
-    expect(screen.getByText('bash deploy/upgrade-fork.sh --tag v2.33.0')).toBeTruthy();
-    expect(screen.queryByText('versionUpdate.buttons.updateNow')).toBeNull();
-    expect(screen.queryByText('npm install -g @cloudcli-ai/cloudcli@latest')).toBeNull();
+    expect(screen.getByText('bash deploy/upgrade-fork.sh --tag v2.37.1')).toBeTruthy();
+    expect(screen.queryByText(/npm install|git checkout|updateNow/)).toBeNull();
   });
 
-  it('preserves standard Update Now button when customBuild is explicitly false', () => {
+  it('shows read-only server upgrade hint without web installation when customBuild is false', () => {
     render(
       <VersionUpgradeModal
         isOpen
         onClose={() => undefined}
         releaseInfo={null}
-        currentVersion="2.32.0"
-        latestVersion="2.33.0"
-        installMode="npm"
+        currentVersion="2.36.0"
+        latestVersion="2.37.1"
         customBuild={false}
         updateAvailable
       />,
     );
 
-    expect(screen.getByText('versionUpdate.buttons.updateNow')).toBeTruthy();
+    expect(screen.getByText('versionUpdate.serverHint')).toBeTruthy();
+    expect(screen.queryByText('versionUpdate.customBuildBadge')).toBeNull();
+    expect(screen.queryByText(/npm install|git checkout|updateNow/)).toBeNull();
   });
 });

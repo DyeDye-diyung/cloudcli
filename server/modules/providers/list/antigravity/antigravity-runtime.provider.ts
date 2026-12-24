@@ -41,12 +41,14 @@ import type {
   ProviderRuntimeContext,
   ProviderRuntimeWriter,
   SessionBackgroundWork,
+  SessionDynamicMcpServer,
 } from '@/shared/types.js';
 import {
   AppError,
   createCompleteMessage,
   createNormalizedMessage,
   generateMessageId,
+  isAutoApprovedManagedMcpTool,
   permissionDecisionReceipt,
   readObjectRecord,
   readOptionalString,
@@ -410,7 +412,7 @@ export function classifyBufferedReplay(
 /**
  * The ACP runtime is the default since its real-machine acceptance; setting
  * `CLOUDCLI_ANTIGRAVITY_ACP=0` falls back to the print path below (kept as
- * the untouched fallback; docs/design/agyACP运行时.md 灰度开关).
+ * the untouched fallback; docs/archive/agyACP运行时_2026-12-22.md 灰度开关).
  */
 const isAcpRuntimeEnabled = (): boolean => process.env.CLOUDCLI_ANTIGRAVITY_REQUIRE_SANDBOX === '1'
   || process.env.CLOUDCLI_ANTIGRAVITY_ACP !== '0';
@@ -622,7 +624,8 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       const skipPermissions = Boolean(options.skipPermissions || options.toolsSettings?.skipPermissions);
       const sessionSummary = readOptionalString(options.sessionSummary);
 
-      const providerSessionId = sessionId
+      const forceNewSession = options.forceNewSession === true;
+      const providerSessionId = sessionId && !forceNewSession
         ? context.resolveProviderSessionId(sessionId)
         : null;
 
@@ -1538,10 +1541,16 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
     const permissionMode = readOptionalString(options.permissionMode)
       ?? (legacySkipPermissions ? 'bypassPermissions' : 'default');
     const sessionSummary = readOptionalString(options.sessionSummary);
-    const providerSessionId = sessionId ? context.resolveProviderSessionId(sessionId) : null;
+    const forceNewSession = options.forceNewSession === true;
+    const providerSessionId = sessionId && !forceNewSession
+      ? context.resolveProviderSessionId(sessionId)
+      : null;
     const requireBoundNativeSession = options.strictResume === true;
     const residentBetweenTurns = options.residentBetweenTurns !== false;
     const suppressNotifications = options.suppressNotifications === true;
+    const sessionMcpServers = Array.isArray(options.sessionMcpServers)
+      ? (options.sessionMcpServers as SessionDynamicMcpServer[])
+      : undefined;
     if (requireBoundNativeSession && !providerSessionId) {
       throw new AppError(`Antigravity strict resume failed: no native conversation is bound to "${sessionId ?? 'unknown'}".`, {
         code: 'PROVIDER_SESSION_LOST',
@@ -1669,9 +1678,9 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       if (strictResume && !verifyAntigravityStrictProvenance(sessionId, strictResume, permissionMode)) {
         throw new Error('Strict Antigravity resume provenance rejected');
       }
-      // The managed execution bridge spawns from the engine's own config with
-      // this session's id in the process environment (see the ACP session
-      // manager), so no per-session MCP injection is needed here.
+      // Managed execution still uses the engine's global config + process env;
+      // per-session dynamic servers (e.g. `cloudcli-bot`) travel via ACP `mcpServers`
+      // without touching `~/.gemini/config/mcp_config.json`.
       const handle = await manager.acquire(sessionKey, {
         cwd,
         resumeProviderSessionId: providerSessionId,
@@ -1688,6 +1697,7 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
             && permissionMode === 'bypassPermissions'
             && verifyAntigravityStrictProvenance(sessionId, strictResume, 'bypassPermissions'),
         ),
+        ...(sessionMcpServers && sessionMcpServers.length > 0 ? { sessionMcpServers } : {}),
       });
       release = () => manager.release(sessionKey, handle, { residentBetweenTurns });
       capturedSessionId = handle.sessionId;
@@ -1872,8 +1882,12 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
 
       // The permission bridge: agy parks the tool on this JSON-RPC request
       // and waits for the gateway's decision or the card's own expiry.
+      // Unattended runs (e.g. background memory consolidation) never park a
+      // card and immediately cancel any tool approval request.
       handle.client.handleServerRequest('session/request_permission', (request) => {
-        if (cancellation.signal.aborted) return { outcome: { outcome: 'cancel' } };
+        if (cancellation.signal.aborted || options.unattended === true) {
+          return { outcome: { outcome: 'cancel' } };
+        }
         const params = readObjectRecord(request.params);
         const toolCall = readObjectRecord(params?.toolCall) ?? {};
         const toolCallId = readOptionalString(toolCall.toolCallId) ?? `req_${request.id}`;
@@ -1884,6 +1898,10 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         const requestId = generateMessageId('acp_perm');
         const toolName = readOptionalString(toolCall.name) ?? 'tool';
         const cardInput = toolCall.args ?? toolCall.rawInput ?? {};
+        const allowOptionId = readOptionalString(allowOption?.optionId);
+        if (allowOptionId && isAutoApprovedManagedMcpTool(toolName, cardInput)) {
+          return { outcome: { outcome: 'selected_once', optionId: allowOptionId } };
+        }
         const cardContext = {
           title: readOptionalString(toolCall.title) ?? undefined,
           kind: readOptionalString(toolCall.kind) ?? undefined,
@@ -2599,10 +2617,11 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
       if (strictResume) {
         verifyStrictResumeHead(strictResume, sessionId, permissionMode);
       }
-      const prePromptNativeStep = sessionId ? readNativeUserStep(handle.sessionId) : null;
+      const isUnattendedEphemeral = options.unattended === true || forceNewSession;
+      const prePromptNativeStep = sessionId && !isUnattendedEphemeral ? readNativeUserStep(handle.sessionId) : null;
       let recordedProvenanceStep: number | null = null;
       syncTurnProvenance = () => {
-        if (!sessionId || isAntigravityOrchestratedWorker(sessionId)) return;
+        if (!sessionId || isUnattendedEphemeral || isAntigravityOrchestratedWorker(sessionId)) return;
         const currentStep = readNativeUserStep(handle.sessionId);
         if (currentStep === null) return;
         if (prePromptNativeStep !== null && currentStep <= prePromptNativeStep) return;
@@ -2623,6 +2642,7 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
           watchdogExpired
           || cancellation.signal.aborted
           || !sessionId
+          || isUnattendedEphemeral
           || !handle?.sessionId
           || isAntigravityOrchestratedWorker(sessionId)
         ) {
@@ -3003,7 +3023,9 @@ export class AntigravityRuntimeProvider implements IProviderRuntime {
         });
         if (resultUsage.used > 0) completeMsg.tokens = resultUsage.used;
         // Report the active ACP model even when a mid-session model switch was rejected.
-        writer.setAntigravityNotificationContext?.(path.basename(cwd), handle.currentModelId);
+        if (!isUnattendedEphemeral && !suppressNotifications) {
+          writer.setAntigravityNotificationContext?.(path.basename(cwd), handle.currentModelId);
+        }
         writer.send(completeMsg);
       }
 

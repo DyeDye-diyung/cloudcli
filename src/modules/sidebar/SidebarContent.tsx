@@ -2,13 +2,15 @@ import { type ReactNode, useState } from 'react';
 import { Activity, Archive, ChevronDown, ChevronRight, Folder, MessageSquare, RotateCcw, Search, Trash2 } from 'lucide-react';
 import type { TFunction } from 'i18next';
 
+import { SidebarBotsList } from '@/modules/bots';
 import { LLMProviderLogo, ScrollArea } from '@/shared/ui';
-import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationSearchResults, Project, RecentConversationListItem, ReleaseInfo, SearchProgress, SessionWithProvider, SidebarProjectListProps, SidebarSearchMode } from '@/shared/types';
+import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationSearchResults, Project, RecentConversationListItem, ReleaseInfo, SearchProgress, SessionWithProvider, SidebarBotsListState, SidebarProjectListProps, SidebarSearchMode } from '@/shared/types';
 import { formatCompactAge, getAllSessions } from '@/modules/sidebar/utils/sidebarProjectFormatting';
 import SidebarFooter from '@/modules/sidebar/SidebarFooter';
 import SidebarHeader from '@/modules/sidebar/SidebarHeader';
 import SidebarProjectList from '@/modules/sidebar/SidebarProjectList';
 import SidebarRecentConversations from '@/modules/sidebar/SidebarRecentConversations';
+import SidebarSessionItem from '@/modules/sidebar/SidebarSessionItem';
 
 function HighlightedSnippet({ snippet, highlights }: { snippet: string; highlights: { start: number; end: number }[] }) {
   const parts: ReactNode[] = [];
@@ -129,6 +131,7 @@ type SidebarContentProps = {
   isRecentConversationsLoading: boolean;
   isLoadingMoreRecentConversations: boolean;
   recentConversationsError: boolean;
+  botsListState?: SidebarBotsListState;
   searchFilter: string;
   onSearchFilterChange: (value: string) => void;
   onClearSearchFilter: () => void;
@@ -147,10 +150,14 @@ type SidebarContentProps = {
   // Conversation result clicks pass back the DB projectId (or null when the
   // server couldn't resolve it). Consumers must handle the null case.
   onConversationResultClick: (projectId: string | null, sessionId: string, provider: string, messageTimestamp?: string | null, messageSnippet?: string | null) => void;
+  onOpenBotSession?: (project: Project, session: SessionWithProvider) => void;
   onRefresh: () => void;
   isRefreshing: boolean;
   onCreateProject: () => void;
   onCollapseSidebar: () => void;
+  showTasksHub?: boolean;
+  pendingApprovalsCount?: number;
+  onOpenTasksHub?: () => void;
   updateAvailable: boolean;
   restartRequired: boolean;
   releaseInfo: ReleaseInfo | null;
@@ -179,6 +186,7 @@ export default function SidebarContent({
   isRecentConversationsLoading,
   isLoadingMoreRecentConversations,
   recentConversationsError,
+  botsListState,
   searchFilter,
   onSearchFilterChange,
   onClearSearchFilter,
@@ -195,10 +203,14 @@ export default function SidebarContent({
   onRestoreArchivedSession,
   onDeleteArchivedSession,
   onConversationResultClick,
+  onOpenBotSession,
   onRefresh,
   isRefreshing,
   onCreateProject,
   onCollapseSidebar,
+  showTasksHub = false,
+  pendingApprovalsCount = 0,
+  onOpenTasksHub,
   updateAvailable,
   restartRequired,
   releaseInfo,
@@ -257,6 +269,9 @@ export default function SidebarContent({
         isRefreshing={isRefreshing}
         onCreateProject={onCreateProject}
         onCollapseSidebar={onCollapseSidebar}
+        showTasksHub={showTasksHub}
+        pendingApprovalsCount={pendingApprovalsCount}
+        onOpenTasksHub={onOpenTasksHub}
         currentVersion={currentVersion}
         t={t}
       />
@@ -427,6 +442,52 @@ export default function SidebarContent({
               )}
             </div>
           ) : null
+        ) : searchMode === 'bots' ? (
+          <SidebarBotsList
+            projects={projects}
+            selectedProject={projectListProps.selectedProject}
+            selectedSession={projectListProps.selectedSession}
+            searchFilter={searchFilter}
+            activeSessions={projectListProps.activeSessions}
+            onOpenBotSession={onOpenBotSession ?? (() => {})}
+            onProjectsRefresh={onRefresh}
+            botsState={botsListState}
+            renderSessionItem={({ project, session, isRunning }) => {
+              const sessionRename =
+                projectListProps.activeRename?.target === 'session'
+                && projectListProps.activeRename.id === session.id
+                  ? projectListProps.activeRename
+                  : null;
+              return (
+                <SidebarSessionItem
+                  project={project}
+                  session={session}
+                  selectedSession={projectListProps.selectedSession}
+                  isProcessing={isRunning}
+                  hasBackgroundWork={projectListProps.backgroundSessionIds.has(session.id)}
+                  needsAttention={projectListProps.attentionSessionIds.has(session.id)}
+                  currentTime={projectListProps.currentTime}
+                  isEditing={sessionRename !== null}
+                  renameDraft={sessionRename?.draft ?? ''}
+                  onRenameDraftChange={projectListProps.onRenameDraftChange}
+                  onStartEditingSession={projectListProps.onStartEditingSession}
+                  onCancelEditingSession={projectListProps.onCancelEditingSession}
+                  onSaveEditingSession={projectListProps.onSaveEditingSession}
+                  onProjectSelect={projectListProps.onProjectSelect}
+                  onSessionSelect={(selected) => onOpenBotSession?.(project, selected)}
+                  onDeleteSession={projectListProps.onDeleteSession}
+                  onArchiveSession={projectListProps.onArchiveSession}
+                  onForkSession={projectListProps.onForkSession}
+                  onSetSessionPinned={projectListProps.onSetSessionPinned}
+                  isSelecting={false}
+                  isChecked={false}
+                  onToggleSessionSelected={projectListProps.onToggleSessionSelected}
+                  nested
+                  t={t}
+                />
+              );
+            }}
+          />
         ) : searchMode === 'conversations' ? (
           <SidebarRecentConversations
             conversations={recentConversations}

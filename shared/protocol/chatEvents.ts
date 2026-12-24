@@ -67,6 +67,7 @@ export type GatewayEventKind =
   | 'queued_message_dispatched'
   | 'scheduled_messages_changed'
   | 'execution_tasks_changed'
+  | 'bots_changed'
   | 'side_question'
   | 'strict_resume_accepted'
   | 'protocol_error';
@@ -111,6 +112,20 @@ export type AsyncQuestion = {
   title: string;
   /** Suggested answers in display order, the recommended one first. Empty when the engine asked for a free-text answer only. */
   options: string[];
+};
+
+/**
+ * Metadata extracted from a stripped `[CloudCLI Bot Context]` envelope on a user turn.
+ *
+ * Provider adapters and transcript unification strip the server-injected Bot
+ * context header so the visible user bubble, title extraction, and copy/edit
+ * actions operate strictly on the user's real input while the UI can still
+ * display a compact badge showing which Bot context was active.
+ */
+export type BotContextBadge = {
+  botId: string;
+  botName: string;
+  mode: 'interactive' | 'wakeup' | 'recall';
 };
 
 /**
@@ -407,6 +422,8 @@ export type SessionUpsertedEvent = {
     forkAncestors?: SessionForkAncestor[];
     /** Cross-engine coordinator session id when this session is an orchestrated worker. */
     orchestrationParentSessionId?: string | null;
+    /** Owning project Bot id when this session belongs to a Bot; null for plain sessions. */
+    botId?: string | null;
   };
   project: SessionUpsertedProject | null;
   timestamp: string;
@@ -631,6 +648,11 @@ export type NormalizedMessage = {
    * provider when it reads the engine's reply envelope off the user's text.
    */
   answeredQuestions?: AnsweredQuestion[];
+  /**
+   * User `text` rows only: metadata from a stripped `[CloudCLI Bot Context]`
+   * envelope injected on a Bot's first interactive turn or detached wakeup.
+   */
+  botContextBadge?: BotContextBadge;
   /**
    * User `text` rows only: the client-generated message id the turn was sent
    * with, when the engine echoes it back (Codex's `clientId`). The echo's own

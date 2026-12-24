@@ -1,8 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDownIcon } from 'lucide-react';
 
+import { BotBootstrapEmptyState, BotMemoryPanel, BotSessionBar, useBotDetail } from '@/modules/bots';
+import { BOTS_CHANGED_EVENT } from '@/shared/constants';
 import { useWebSocket } from '@/shared/context/WebSocketContext';
+import { BotProposalActionsContext } from '@/modules/chat/context/BotProposalActionsContext';
 import PermissionContext from '@/modules/chat/context/PermissionContext';
 import type { ChatInterfaceProps, PermissionMode } from '@/shared/types';
 import { readDraftText, writeDraftText } from '@/shared/chatDrafts';
@@ -57,6 +60,12 @@ function ChatInterface({
   const { subscribe, isConnected } = useWebSocket();
   const { t } = useTranslation('chat');
   const { providerAuthStatus, refreshProviderAuthStatuses } = useProviderAuthStatus();
+  // Tracks which Bot's docked Workbench & Memory panel is open; automatically closes when switching sessions.
+  const [memoryPanelBotId, setMemoryPanelBotId] = useState<string | null>(null);
+
+  const activeBotId = selectedSession?.botId ?? null;
+  const { bot: activeBot } = useBotDetail(activeBotId);
+  const isBotMemoryPanelOpen = Boolean(activeBotId && memoryPanelBotId === activeBotId);
 
   useEffect(() => {
     void refreshProviderAuthStatuses();
@@ -279,6 +288,7 @@ function ChatInterface({
     editQueuedDraft,
     deleteQueuedDraft,
     handleVoiceTranscript,
+    sendPresetMessage,
     handleInputChange,
     handleKeyDown,
     handlePaste,
@@ -583,9 +593,14 @@ function ChatInterface({
     if (wasProcessingRef.current && !isProcessing) {
       void refreshScheduledJobs();
       void refreshScheduledMessages();
+      // Refresh docked Bot workbench & memory panels after a Bot turn settles
+      // so MCP tool writes (`bot_state_patch` / `bot_memory_retain`) show immediately.
+      if (activeBotId && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(BOTS_CHANGED_EVENT, { detail: { botId: activeBotId } }));
+      }
     }
     wasProcessingRef.current = isProcessing;
-  }, [isProcessing, refreshScheduledJobs, refreshScheduledMessages]);
+  }, [activeBotId, isProcessing, refreshScheduledJobs, refreshScheduledMessages]);
 
   const { capabilities: providerCapabilities } = useProviderCapabilitiesMap();
   // Informational only: engines that schedule inside their own session get a
@@ -708,6 +723,53 @@ function ChatInterface({
   // work. Say so on the edit affordance instead of letting the send fail.
   const messageEditingBlockedByBackgroundWork = provider === 'claude' && hasActiveBackgroundTasks;
 
+  const handleStartNewBotSession = useCallback(async (targetBotId: string) => {
+    const response = await api.bots.openSession(targetBotId, { reuseLatest: false });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const payload = (await response.json()) as {
+      data?: { sessionId?: string; permissionMode?: string };
+    };
+    const opened = payload.data;
+    if (!opened?.sessionId) {
+      return;
+    }
+    if (opened.permissionMode && typeof localStorage !== 'undefined') {
+      const storageKey = `permissionMode-${opened.sessionId}`;
+      if (!localStorage.getItem(storageKey)) {
+        localStorage.setItem(storageKey, opened.permissionMode);
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(BOTS_CHANGED_EVENT, { detail: { botId: targetBotId } }));
+    }
+    onNavigateToSession?.(opened.sessionId);
+  }, [onNavigateToSession]);
+
+  const botProposalActionsValue = useMemo(() => ({
+    activeBotId,
+    activeBotSoulPrompt: activeBot?.soulPrompt ?? null,
+    onContinueTuning: activeBotId
+      ? () => sendPresetMessage(t('bots:proposal.continueAdjustingPrompt'))
+      : undefined,
+    onClearContext: activeBotId && supportsContextClearing
+      ? () => void confirmClearContext()
+      : undefined,
+    onStartNewSession: activeBotId && !supportsContextClearing && onNavigateToSession
+      ? handleStartNewBotSession
+      : undefined,
+  }), [
+    activeBot?.soulPrompt,
+    activeBotId,
+    confirmClearContext,
+    handleStartNewBotSession,
+    onNavigateToSession,
+    sendPresetMessage,
+    supportsContextClearing,
+    t,
+  ]);
+
   if (!selectedProject) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -725,7 +787,20 @@ function ChatInterface({
 
   return (
     <PermissionContext.Provider value={permissionContextValue}>
-      <div className="flex h-full min-h-0 flex-col">
+      <BotProposalActionsContext.Provider value={botProposalActionsValue}>
+      <div className="flex h-full min-h-0 flex-1 overflow-hidden">
+      <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
+        {activeBotId && (
+          <BotSessionBar
+            botId={activeBotId}
+            selectedProject={selectedProject}
+            currentPermissionMode={permissionMode}
+            isMemoryPanelOpen={isBotMemoryPanelOpen}
+            onToggleMemoryPanel={() => setMemoryPanelBotId((current) => (current === activeBotId ? null : activeBotId))}
+            onTunePersona={() => sendPresetMessage(t('bots:bootstrap.tunePersonaPrompt'))}
+            onOpenAgentsFile={onFileOpen ? () => onFileOpen('AGENTS.md') : undefined}
+          />
+        )}
         {chatMessages.length === 0 ? (
           (isLoadingSessionMessages || isProcessing) ? (
             <div className="flex min-h-0 flex-1 items-center justify-center">
@@ -734,6 +809,11 @@ function ChatInterface({
                 <p>{t('session.loading.sessionMessages')}</p>
               </div>
             </div>
+          ) : activeBotId ? (
+            <BotBootstrapEmptyState
+              botId={activeBotId}
+              onSendPrompt={sendPresetMessage}
+            />
           ) : (
             <ProviderSelectionEmptyState
               selectedSession={selectedSession}
@@ -806,6 +886,7 @@ function ChatInterface({
           handlePermissionDecision={handlePermissionDecision}
           handleGrantToolPermission={handleGrantToolPermission}
           sessionId={currentSessionId}
+          workspacePath={selectedProject?.fullPath || selectedProject?.path || null}
           onDismissPermissionRequest={(requestId) => {
             setPendingPermissionRequests((previous) =>
               previous.filter((request) => request.requestId !== requestId),
@@ -908,6 +989,16 @@ function ChatInterface({
         </div>
       </div>
 
+      {activeBotId && isBotMemoryPanelOpen && (
+        <BotMemoryPanel
+          botId={activeBotId}
+          onClose={() => setMemoryPanelBotId(null)}
+          onNavigateToSession={onNavigateToSession}
+          onAskBotUpdateWorkbench={() => sendPresetMessage(t('bots:drawer.askBotUpdateWorkbenchPrompt'))}
+        />
+      )}
+      </div>
+
       <CommandResultModal
         payload={commandModalPayload}
         onClose={closeCommandModal}
@@ -923,6 +1014,7 @@ function ChatInterface({
       {/* In-app confirmations: composer bash commands and /clear. */}
       {composerCommandDialog}
       {clearContextDialog}
+      </BotProposalActionsContext.Provider>
     </PermissionContext.Provider>
   );
 }

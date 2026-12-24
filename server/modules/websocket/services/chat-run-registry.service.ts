@@ -502,6 +502,17 @@ export const chatRunRegistry = {
     baseRowId?: string | null;
     /** Suppresses routine terminal completion push notifications for orchestrated worker runs. */
     suppressNotifications?: boolean;
+    /** Optional lifecycle observer for permission requests/cancellations emitted on this run. */
+    onPermissionLifecycle?: (event: {
+      kind: 'requested' | 'cancelled';
+      requestId: string;
+      toolName?: string;
+    }) => void;
+    /** Optional lifecycle observer for compaction status frames emitted on this run. */
+    onCompactionLifecycle?: (event: {
+      phase: 'running' | 'done' | 'failed';
+      trigger?: 'manual' | 'auto';
+    }) => void;
   }): ChatRun | null {
     const existing = runs.get(input.appSessionId);
     if (existing && existing.status === 'running') {
@@ -560,6 +571,8 @@ export const chatRunRegistry = {
         recordProviderSessionId(run, providerSessionId, replacement);
       },
       decorateOutboundEvent: (message) => decorateAndRecordEvent(run, message),
+      ...(input.onPermissionLifecycle ? { onPermissionLifecycle: input.onPermissionLifecycle } : {}),
+      ...(input.onCompactionLifecycle ? { onCompactionLifecycle: input.onCompactionLifecycle } : {}),
       // Once the round is over, an engine still holding the session's
       // background work reports through this writer: those reports reach every
       // tab watching the session now, including one that reconnected after a

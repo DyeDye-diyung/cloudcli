@@ -39,11 +39,13 @@ import type {
   ActiveEngineTurn,
   AnyRecord,
   SessionBackgroundWork,
+  SessionDynamicMcpServer,
   NormalizedMessage,
   ProviderPermissionDecision,
   ProviderMcpServer,
   ProviderRuntimeContext,
   ProviderRuntimeWriter,
+  ZcodeBashWatchdogCause,
 } from '@/shared/types.js';
 import { createCompleteMessage, createNormalizedMessage, generateMessageId, readObjectRecord, readOptionalString } from '@/shared/utils.js';
 import { notifyRunFailed, notifyRunStopped, rememberSessionReplyPreview } from '@/modules/notifications/index.js';
@@ -57,6 +59,7 @@ import {
 
 import { ZCodeMcpProvider } from './zcode-mcp.provider.js';
 import { zcodeBackgroundWork } from './zcode-background-work.js';
+import { ZCodeIdleSessions } from './zcode-idle-sessions.js';
 import { SESSION_LOST_METHOD } from './zcode-codec.js';
 import { listZCodeEngineTurns, observeZCodeEngineTurn } from './zcode-engine-turns.js';
 import { protocolClient } from './zcode-protocol.client.js';
@@ -67,6 +70,7 @@ import {
   ZCODE_CANCELLED_NOTICE_KEY,
 } from './zcode-live-event-normalizer.js';
 import { readZCodeBackgroundSettlements } from './zcode-bash-settle-reader.js';
+import { createZcodeBashWatchdog } from './zcode-background-bash-watchdog.js';
 import { buildZCodeSendModelParams } from './zcode-models.provider.js';
 import { EngineSilenceTimeoutError, ZCodeRunLifecycle, resolveSilenceTimeoutMs } from './zcode-run-lifecycle.js';
 import type { RunHandle, RunSettle } from './zcode-run-lifecycle.js';
@@ -79,32 +83,19 @@ const EXECUTION_MCP_SERVER_NAME = 'cloudcli-execution';
 const EXECUTION_SESSION_ENV = 'CLOUDCLI_EXECUTION_SESSION';
 
 /**
+ * Upper bound (ms) to wait for session-scoped dynamic MCP servers (e.g.
+ * `cloudcli-bot`) to finish connecting via `v4/conversation/contextComposition`
+ * before sending the turn prompt. Prevents slow or unreachable user MCPs from
+ * wedging a turn indefinitely while giving local stdio bridges ample time.
+ */
+const SESSION_MCP_READY_TIMEOUT_MS = 10_000;
+
+/**
  * A session-dynamic MCP server definition a caller hands to the runtime so an
  * engine session sees it on top of the servers the user already configured.
- * ZCodeRuntimeProvider.buildSessionMcpServers merges these into the session's
- * `params.mcpServers` payload; the input contract exists for upcoming managed
- * per-session callers (e.g. the planned cloudcli-bot bridge), and
- * zcode-session-mcp.test.ts builds it directly.
+ * Alias over the shared `SessionDynamicMcpServer` contract.
  */
-export type ZCodeSessionExtraMcpServer =
-  | {
-      /** stdio server: the engine spawns `command` with `args`. */
-      type: 'stdio';
-      name: string;
-      command: string;
-      args: string[];
-      cwd?: string;
-      env?: Record<string, string>;
-      isolation?: string;
-    }
-  | {
-      /** http server: the engine connects to `url` with `headers`. */
-      type: 'http';
-      name: string;
-      url: string;
-      headers?: Record<string, string>;
-      isolation?: string;
-    };
+export type ZCodeSessionExtraMcpServer = SessionDynamicMcpServer;
 
 /**
  * Pure builder for the ZCode session `mcpServers` payload.
@@ -170,24 +161,30 @@ export const buildZCodeSessionMcpPayload = (
   // Extra servers merge by name AFTER the configured list: a name the user's
   // config already defines is replaced by the session-dynamic definition, so
   // the caller's entry always wins over possibly stale user config.
+  //
+  // Server-injected dynamic servers use `scope: 'user'` (never `'workspace'`):
+  // ZCode flags `scope: 'workspace'` entries as untrusted project MCP servers
+  // and refuses to connect without an interactive trust prompt.
   for (const extra of extraServers) {
     const entry: AnyRecord = extra.type === 'stdio'
       ? {
           name: extra.name,
-          scope: 'workspace',
+          scope: 'user',
           command: extra.command,
           args: extra.args,
           ...(extra.cwd ? { cwd: extra.cwd } : {}),
           env: Object.entries(extra.env ?? {}).map(([name, value]) => ({ name, value })),
           isolation: extra.isolation ?? 'session',
+          ...(typeof extra.alwaysLoad === 'boolean' ? { alwaysLoad: extra.alwaysLoad } : {}),
         }
       : {
           name: extra.name,
-          scope: 'workspace',
+          scope: 'user',
           type: 'http',
           url: extra.url,
           headers: Object.entries(extra.headers ?? {}).map(([name, value]) => ({ name, value })),
           isolation: extra.isolation ?? 'session',
+          ...(typeof extra.alwaysLoad === 'boolean' ? { alwaysLoad: extra.alwaysLoad } : {}),
         };
     const overriddenIndex = merged.findIndex((item) => item.name === extra.name);
     if (overriddenIndex >= 0) {
@@ -313,6 +310,13 @@ function bashSettleReconcileIntervalMs(): number {
 const bashSettleWatches = new Map<string, { timer: NodeJS.Timeout; engineSessionId: string }>();
 
 /**
+ * Read timeout for one watchdog output probe. A hung probe only delays the
+ * stall verdict to a later tick, so it fails fast instead of stalling the
+ * reconciler tick's fire-and-forget evaluation.
+ */
+const ZCODE_BASH_WATCHDOG_PROBE_TIMEOUT_MS = 5_000;
+
+/**
  * The acknowledgement a backgrounded Bash call completes with. Three wordings
  * exist engine-side (a `run_in_background` launch, an assistant-mode blocking
  * budget moved the call, the user backgrounded it manually) and all share the
@@ -331,6 +335,20 @@ const BACKGROUND_LAUNCH_ACK = /\bbackground\S*\s.*\bID:\s*(exec_[0-9a-f]{8}-[0-9
  * prompt went out, and the next run then resumes the still-unwritten session.
  */
 const sessionsAwaitingFirstPrompt = new Set<string>();
+
+/** Shared by the runtime and fork provider so a directory release cannot race activation. */
+export const idleSessions = new ZCodeIdleSessions(
+  (id, appId) => sessionsAwaitingFirstPrompt.has(id)
+    || !!runLifecycle.handleOf(appId)
+    || zcodeBackgroundWork.hasSession(appId)
+    || runLifecycle.hasPendingPermissionsForSession(id)
+    || listZCodeEngineTurns().some((turn) => turn.engineSessionId === id),
+  (id) => {
+    appliedPermissionModes.delete(id);
+    sessionsAwaitingFirstPrompt.delete(id);
+    runLifecycle.releaseSessionTarget(id);
+  },
+);
 
 /**
  * ZCode permissions facet: answers the engine's pending
@@ -451,7 +469,7 @@ const ZCODE_COMMAND_CLIENT_ID = 'cloudcli';
  * error the caller reports instead of a silent no-op.
  */
 async function sendZCodeCommand(
-  command: { commandId: string; sessionId: string; type: 'sendText' | 'stop'; payload: AnyRecord },
+  command: { commandId: string; sessionId: string; type: 'sendText' | 'stop' | 'cancelBackgroundWork'; payload: AnyRecord },
   acceptedStatuses: readonly string[],
   timeoutMs?: number,
 ): Promise<AnyRecord> {
@@ -472,6 +490,24 @@ async function sendZCodeCommand(
 }
 
 /**
+ * Extracts the finished `toolCallId` from a live engine event carrying a tool
+ * result or error, so the global session-event observer can retract zombie
+ * question/approval cards even during engine-initiated turns with no active run.
+ */
+function readFinishedToolCallId(
+  event: NonNullable<ReturnType<typeof readZCodeSessionEvent>>,
+): string | undefined {
+  const kind = readOptionalString(event.payload.kind);
+  if (event.type === 'tool_call_scheduled' && (kind === 'result' || kind === 'error')) {
+    return readOptionalString(event.payload.toolCallId);
+  }
+  if (event.type === 'model_streaming' && (kind === 'tool_result' || kind === 'tool_error')) {
+    return readOptionalString(event.payload.toolCallId);
+  }
+  return undefined;
+}
+
+/**
  * ZCode Runtime Provider Implementation
  *
  * Manages ZCode session execution using the app-server protocol, handling:
@@ -486,6 +522,77 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
   readonly supportsTaskExecution = true;
   /** Phase 1.0 probe confirmed ZCode supports session-isolated HTTP MCP headers on session/create & resume. */
   readonly supportsCoordinator = true;
+  /**
+   * Cancels leaked background Bash tasks: one running past its max-runtime
+   * budget, or one whose engine output has gone quiet for the stall budget.
+   * The bash settle reconciler's tick is the heartbeat; cancellation rides
+   * the engine's native `cancelBackgroundWork` command, which kills the
+   * task's process group, and the settled card is retired locally because
+   * the engine injects no settlement message for a watchdog cancel.
+   */
+  private readonly bashWatchdog = createZcodeBashWatchdog({
+    probe: async (engineSessionId, taskId) => {
+      try {
+        const result = await protocolClient.sendRequest<AnyRecord>(
+          'v4/conversation/backgroundBashOutput',
+          { sessionId: engineSessionId, workId: taskId },
+          ZCODE_BASH_WATCHDOG_PROBE_TIMEOUT_MS,
+        );
+        // An empty string is a valid silent signature — the exact leak shape
+        // this watchdog exists for — so only a missing/non-string field may
+        // collapse to "probe failed".
+        const output = result?.output;
+        return typeof output === 'string' ? output : undefined;
+      } catch (error) {
+        console.warn('[ZCode] background Bash watchdog probe failed:', {
+          engineSessionId,
+          taskId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return undefined;
+      }
+    },
+    cancel: async ({ appSessionKey, engineSessionId, taskId, cause, writer }) => {
+      // Between the tick's decision and this call the task may have settled
+      // normally; cancelling or writing a fake notice for it would be wrong.
+      if (!this.bashCardOutstanding(appSessionKey, taskId)) {
+        return { ok: true };
+      }
+      try {
+        await sendZCodeCommand(
+          {
+            commandId: randomUUID(),
+            sessionId: engineSessionId,
+            type: 'cancelBackgroundWork',
+            payload: { workId: taskId },
+          },
+          ['accepted'],
+        );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // Rejections for tasks the engine no longer runs mean the leak is
+        // over; anything else is a real failure the retry may still fix.
+        const stale = message.includes('background_task_not_running')
+          || message.includes('background_task_not_found');
+        if (!stale) {
+          console.warn(`[ZCode] background Bash watchdog cancel failed for ${taskId} (${cause}): ${message}`);
+          return { ok: false, error: message };
+        }
+      }
+      if (!this.bashCardOutstanding(appSessionKey, taskId)) {
+        return { ok: true };
+      }
+      this.retireWatchdogCancelledTask(appSessionKey, engineSessionId, taskId, cause, writer);
+      return { ok: true };
+    },
+    onGiveUp: (appSessionKey, taskId, cause) => {
+      console.warn(
+        `[ZCode] background Bash ${taskId} survived both watchdog cancels (${cause}); giving up on session ${appSessionKey}`,
+      );
+    },
+    logger: { warn: (message) => console.warn(message) },
+  });
+
   constructor() {
     // Installed once per process: the bridge is stateless over the lifecycle
     // registries, so a single installation serves every run. (Per-run
@@ -495,7 +602,10 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     // Installed once per process, like the request handler above: the registry
     // is module state, and one observer covers every session's events — not
     // only those a run still listens to.
-    protocolClient.setSessionEventObserver((notification) => observeZCodeEngineTurn(notification));
+    protocolClient.setSessionEventObserver((notification) => {
+      observeZCodeEngineTurn(notification);
+      this.observeSessionPermissions(notification);
+    });
   }
 
   /**
@@ -524,9 +634,12 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     // would stay silent (the gateway only logs runtime rejections).
     const suppressNotifications = options.suppressNotifications === true;
     let zcodeSessionId: string;
+    let dynamicMcpInjected = false;
+    await idleSessions.beginOpen();
     try {
       const resolved = await this.resolveOrCreateSession(appSessionId, options, context, writer);
       zcodeSessionId = resolved.sessionId;
+      dynamicMcpInjected = resolved.dynamicMcpInjected;
     } catch (error) {
       this.sendRuntimeError(writer, appSessionId, error);
       this.notifyRunOutcome({
@@ -537,6 +650,24 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
         outcome: { failed: true, error },
       });
       throw error;
+    } finally {
+      idleSessions.endOpen();
+    }
+
+    // Register the session's persistent event-channel target for interactive
+    // conversations so interactions raised outside an active run (background
+    // agents, engine-initiated report turns after background work settles)
+    // reach subscribed clients and the replay buffer instead of failing with
+    // "No active chat stream for this session".
+    if (appSessionId && context.publishSessionEvent && options.residentBetweenTurns !== false) {
+      const publishSessionEvent = context.publishSessionEvent;
+      runLifecycle.registerSessionTarget(zcodeSessionId, {
+        appSessionId,
+        writer: {
+          userId: writer.userId,
+          send: (data: unknown) => publishSessionEvent(appSessionId, data as NormalizedMessage),
+        },
+      });
     }
 
     // Abort is requested with the app-facing id; fall back to the ZCode id
@@ -562,6 +693,9 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
         await this.subscribeToSessionEvents(zcodeSessionId);
         await this.configureSessionMode(zcodeSessionId, options);
         modelParams = await this.resolveSendModelParams(options, context);
+        if (dynamicMcpInjected && !handle.abortRequested) {
+          await this.waitForSessionMcpReady(zcodeSessionId, modelParams);
+        }
       } catch (error) {
         this.releaseSessionListener(handle, eventListener, writer, context);
         throw error;
@@ -822,6 +956,11 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     return listZCodeEngineTurns();
   }
 
+  /** Archive requests use the same work and directory guards as idle release. */
+  releaseSession(sessionId: string): Promise<void> {
+    return idleSessions.archive(sessionId);
+  }
+
   /**
    * Whether the session still has an active run, tracked background work,
    * pending permission request, or an engine-initiated turn in flight.
@@ -1012,6 +1151,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     if (outstanding.length === 0) {
       clearInterval(watch.timer);
       bashSettleWatches.delete(appSessionKey);
+      this.bashWatchdog.clearSession(appSessionKey);
       return;
     }
     const settlements = readZCodeBackgroundSettlements(watch.engineSessionId);
@@ -1034,6 +1174,63 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       writer.send(frame);
       this.retireZCodeBashTask(appSessionKey, frame, watch.engineSessionId, writer, false);
     }
+    // The watchdog rides this tick, on the set still outstanding *after* the
+    // settlement pass above — a task this tick just settled normally must not
+    // enter the watchdog. Its evaluation is fire-and-forget — a slow output
+    // probe only delays that task's verdict to a later tick, never the
+    // settlement handling above.
+    const stillOutstanding = zcodeBackgroundWork.list()
+      .find((work) => work.sessionId === appSessionKey)
+      ?.tasks.filter((task) => task.taskType === LOCAL_BASH_TASK_TYPE) ?? [];
+    void this.bashWatchdog.evaluate(stillOutstanding, {
+      appSessionKey,
+      engineSessionId: watch.engineSessionId,
+      writer,
+    });
+  }
+
+  /**
+   * Whether the registry still lists one local Bash card for the session.
+   * The watchdog checks before cancelling and again before writing its
+   * synthetic notice: between the tick's decision and the cancel command the
+   * task may have settled normally, and a settled task must get neither a
+   * cancel nor a fake settlement row.
+   */
+  private bashCardOutstanding(appSessionKey: string, taskId: string): boolean {
+    return zcodeBackgroundWork.list().some((work) => work.sessionId === appSessionKey
+      && work.tasks.some((task) => task.taskId === taskId));
+  }
+
+  /**
+   * Settles a watchdog-cancelled strip card locally: the engine kills the
+   * task without injecting the `<task-notification>` message the normal
+   * retirement paths key on, so the card would otherwise never leave the
+   * strip and the timeline would never show the cancellation. The synthetic
+   * notice goes out first (same order as the settle reconciler), with the
+   * settlement vocabulary's `stopped` status so the live row folds.
+   */
+  private retireWatchdogCancelledTask(
+    appSessionKey: string,
+    engineSessionId: string,
+    taskId: string,
+    cause: ZcodeBashWatchdogCause,
+    writer: ProviderRuntimeWriter,
+  ): void {
+    const frame = createNormalizedMessage({
+      // Derived from the engine task id so replays re-announce the same row
+      // instead of minting a new one (same pattern as the cancelled notice).
+      id: `${taskId}_watchdog_cancel_notice`,
+      sessionId: engineSessionId,
+      provider: 'zcode',
+      kind: 'task_notification',
+      taskId,
+      status: 'stopped',
+      summary: cause === 'stall'
+        ? 'Background command cancelled by the watchdog: stalled with no output'
+        : 'Background command cancelled by the watchdog: run-time limit exceeded',
+    });
+    writer.send(frame);
+    this.retireZCodeBashTask(appSessionKey, frame, engineSessionId, writer, false);
   }
 
   /**
@@ -1077,6 +1274,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     writer: ProviderRuntimeWriter,
     context: ProviderRuntimeContext,
   ): void {
+    idleSessions.touch(handle.sessionId);
     protocolClient.removeSessionListener(handle.sessionId, eventListener);
     if (zcodeBackgroundWork.hasSession(handle.abortKey) && runLifecycle.isNewestRunForEngineSession(handle)) {
       this.armSubagentWatcher(handle.sessionId, handle.abortKey, writer, context);
@@ -1181,6 +1379,60 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
   }
 
   /**
+   * Keeps pending interaction cards clean even when no run listener is
+   * attached to the session (engine-initiated turns after background work
+   * completes, or engine death/session close): retracts timed-out tool calls,
+   * stopped subagents, and closed/lost sessions before releasing the session's
+   * channel target.
+   */
+  private observeSessionPermissions(notification: AnyRecord): void {
+    if (notification.method === SESSION_LOST_METHOD) {
+      const params = notification.params as Record<string, unknown> | undefined;
+      const sessionId = readOptionalString(params?.sessionId);
+      if (!sessionId) {
+        runLifecycle.retractAllPermissions('ZCode engine connection was lost');
+        idleSessions.forget();
+        runLifecycle.releaseSessionTarget();
+        return;
+      }
+      runLifecycle.retractSessionPermissions(sessionId, 'ZCode engine connection was lost');
+      idleSessions.forget(sessionId);
+      runLifecycle.releaseSessionTarget(sessionId);
+      return;
+    }
+
+    const event = readZCodeSessionEvent(notification.params ?? notification, null);
+    if (!event?.sessionId) {
+      return;
+    }
+
+    if (event.type === 'session.closed') {
+      runLifecycle.retractSessionPermissions(event.sessionId, 'The session has closed');
+      idleSessions.forget(event.sessionId);
+      runLifecycle.releaseSessionTarget(event.sessionId);
+      return;
+    }
+
+    idleSessions.touch(event.sessionId);
+    if (!runLifecycle.hasPendingPermissionsForSession(event.sessionId)) {
+      return;
+    }
+
+    if (event.type === 'subagent_stopped') {
+      const agentId = readOptionalString(event.payload.agentId);
+      if (agentId) {
+        runLifecycle.retractSubagentPermissions(event.sessionId, agentId);
+      }
+      return;
+    }
+
+    const finishedToolCallId = readFinishedToolCallId(event);
+    if (finishedToolCallId) {
+      runLifecycle.retractPermissionByToolId(event.sessionId, finishedToolCallId);
+    }
+  }
+
+  /**
    * Optional permission gateway (first version uses mode mapping only).
    *
    * Per §3.2.3: first version uses mode mapping instead of per-tool approval.
@@ -1213,8 +1465,8 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     options: AnyRecord,
     context: ProviderRuntimeContext,
     writer: ProviderRuntimeWriter,
-  ): Promise<{ sessionId: string; resumed: boolean }> {
-    const existingSessionId = appSessionId
+  ): Promise<{ sessionId: string; resumed: boolean; dynamicMcpInjected: boolean }> {
+    const existingSessionId = appSessionId && options.forceNewSession !== true
       ? context.resolveProviderSessionId(appSessionId)
       : null;
 
@@ -1225,16 +1477,23 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     const mcpWorkspacePath = readOptionalString(options.projectPath)
       ?? readOptionalString(options.workspacePath)
       ?? readOptionalString(options.cwd);
+    const extraMcpServers = Array.isArray(options.sessionMcpServers)
+      ? (options.sessionMcpServers as ZCodeSessionExtraMcpServer[])
+      : [];
     const mcpServers = mcpWorkspacePath
-      ? await this.buildSessionMcpServers(appSessionId, mcpWorkspacePath)
+      ? await this.buildSessionMcpServers(appSessionId, mcpWorkspacePath, extraMcpServers)
       : undefined;
+    const dynamicMcpInjected = extraMcpServers.length > 0 && Boolean(mcpServers);
 
     if (existingSessionId) {
       const resumed = await this.tryResumeSession(existingSessionId, mcpServers);
       if (resumed) {
+        const directory = readOptionalString(resumed.session?.workspace?.workspacePath)
+          ?? readOptionalString(options.workspacePath) ?? readOptionalString(options.cwd) ?? '';
+        idleSessions.track(existingSessionId, directory, appSessionId ?? existingSessionId);
         console.debug(`[ZCodeRuntime] Resumed existing session: ${existingSessionId}`);
         await this.repairSessionModelSelection(existingSessionId, resumed, options, context);
-        return { sessionId: existingSessionId, resumed: true };
+        return { sessionId: existingSessionId, resumed: true, dynamicMcpInjected };
       }
       if (options.strictResume === true) {
         throw new Error('原会话已丢失，拒绝创建替代会话');
@@ -1309,6 +1568,8 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
         throw new Error('session/create returned no sessionId');
       }
 
+      idleSessions.track(newSessionId, readOptionalString(result?.session?.workspace?.workspacePath) ?? workspacePath,
+        appSessionId ?? newSessionId);
       writer.setSessionId?.(newSessionId);
       sessionsAwaitingFirstPrompt.add(newSessionId);
 
@@ -1322,7 +1583,7 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
       writer.send(sessionCreatedEvent);
 
       console.info(`[ZCodeRuntime] Created new session: ${newSessionId}`);
-      return { sessionId: newSessionId, resumed: false };
+      return { sessionId: newSessionId, resumed: false, dynamicMcpInjected };
     } catch (error) {
       console.error('[ZCodeRuntime] Failed to create session:', error);
       throw new Error(`Failed to create ZCode session: ${error instanceof Error ? error.message : 'Unknown error'}`);
@@ -1515,6 +1776,45 @@ export class ZCodeRuntimeProvider implements IProviderRuntime {
     } catch (error) {
       console.warn(`[ZCodeRuntime] Failed to set mode ${zcodeMode} for session ${sessionId}:`, error);
       if (options.residentBetweenTurns === false || options.strictResume === true) throw error;
+    }
+  }
+
+  /**
+   * Waits for ZCode's background session MCP startup to finish before sending
+   * the turn prompt when this run injected session-dynamic MCP servers (such as
+   * `cloudcli-bot`).
+   *
+   * ZCode app-server runs with `mcpStartupPolicy: 'background'`, so a freshly
+   * created (or cold-resumed) session launches `isolation: 'session'` stdio
+   * bridges asynchronously and the first `session/send` can race ahead before
+   * `mcp__cloudcli-bot__*` tools are registered.
+   *
+   * Calling the read-only `v4/conversation/contextComposition` query drives
+   * `previewContextComposition` -> `runtime.initializeMcp()` (blocking mode,
+   * awaiting `mcpSession.startup`) on a cold session without mutating history,
+   * and returns immediately from the recorded composition cache on later turns.
+   * Best-effort: older engines (-32601) or timeouts log a warning and continue
+   * so a degraded MCP server never blocks the turn indefinitely.
+   */
+  private async waitForSessionMcpReady(
+    sessionId: string,
+    modelParams: ReturnType<typeof buildZCodeSendModelParams>,
+  ): Promise<void> {
+    const modelSelection = modelParams?.modelSelection;
+    try {
+      await protocolClient.sendRequest(
+        'v4/conversation/contextComposition',
+        {
+          sessionId,
+          ...(modelSelection ? { modelSelection } : {}),
+        },
+        SESSION_MCP_READY_TIMEOUT_MS,
+      );
+    } catch (error) {
+      console.warn(
+        `[ZCodeRuntime] Waiting for session MCP readiness via v4/conversation/contextComposition failed for ${sessionId}; continuing turn:`,
+        error,
+      );
     }
   }
 

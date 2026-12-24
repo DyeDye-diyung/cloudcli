@@ -1,6 +1,6 @@
 # 前端架构（Frontend）
 
-> 基准：2.35.0 / 2026-12-20
+> 基准：c2150c2e / 2026-12-23
 > **核心文档**：改动 `src/shared/**` 或聊天渲染/性能相关代码时**必须同步更新本文**。
 > 普通 bug 修复不动架构的不需要更新（提交时走 `--no-verify`，见 `AGENTS.md`）。
 
@@ -49,7 +49,9 @@ composer 的定时卡片同样不走 Context，也不是实时状态：`useSched
 
 ## Provider 相关前端（零分支原则）
 
-- **能力/目录的唯一来源是后端**：`useProviderCapabilities`（`GET /api/providers/capabilities`）+ `useChatProviderState`（`GET /api/providers/<p>/models` 拉统一模型目录，合成 `providerModelCatalog`）。
+- **能力/目录的唯一来源是后端**：`useProviderCapabilities`（`GET /api/providers/capabilities`）+ `useChatProviderState`（聊天侧管理自定义模型增删并同步写入共享缓存）与共享缓存 Hook `src/shared/hooks/useProviderModelCatalog.ts`（走 `api.providers.models`，模块级缓存、在途去重与变更订阅，聊天改动自定义模型后 `BotFormModal` 等非聊天消费者实时同步）。
+- **Bot 会话首轮权限继承与即时持久化**：新建/打开 Bot 会话时服务端返回持久化 `permissionMode`，`useChatProviderState` 在本地无该会话显式覆盖前以 `default` 兜底并从 `/active-model` 恢复服务端记录的 `permissionMode`（防止 Provider 全局 `bypassPermissions` 泄漏到新建 Bot 首轮），且用户在输入框切换已有会话权限时同步调用 `api.providers.setSessionActivePermissionMode` 落库。
+- **多 Provider 统一模型弹窗**：`src/shared/ui/UnifiedModelPicker.tsx` 收口可搜索、按供应商折叠的跨引擎模型选择器（支持 `allowedProviders` 过滤，如 Bot 场景仅展示 `BOT_COORDINATOR_PROVIDERS`），由聊天空态 `ProviderSelectionEmptyState`、`BotFormModal` 与设置页 `BotConsolidationSettingsSection` 共用。 设置页的父弹窗层级为 9999，Bot 记忆的模型选择器须将 Portal 外层放在它上方，否则设置页会拦截点按。
 - **回退镜像**：`src/shared/providerCatalogFallback.ts` 只用于首屏与请求失败兜底，由 parity 测试钉住与后端一致；**其 key 顺序是全应用引擎规范顺序**（一处改动不要在别处另排顺序）。
 - 共享模型选择器由调用方传入当前选项和保存失败状态（`modelSaveFailed`）。菜单区分保存失败与模型目录加载失败，聊天会话的保存与回滚由 [聊天状态层](./chat.md#模型选择与分组呈现composermodelmenu) 处理。
 - 本地选择持久化为 `<provider>-model` / `<provider>-effort`（`useChatProviderState` 直接读写 localStorage，设备本地，不经 preference store）；共享选择器 `src/shared/ui/ComposerModelMenu.tsx` 完全按当前模型目录的 `effortOptions` 动态投影推理深度分段条与执行模式卡片，不按引擎名写分支，并按 `scopeKey + model` 隔离执行模式回退深度，配合 `useComposerMenuAnchor` 在桌面短上沿空间自动向下翻转及整层滚动兜底。
@@ -91,7 +93,7 @@ WebSocket 进来的帧类型 `ServerEvent` 定义在 `shared/protocol/frames.ts`
 **没有索引签名**。读任何字段之前必须先确定是哪种帧，用 `shared/protocol/frameNarrowing.ts` 的谓词；
 `sessionId` 与 `seq` 并非每种帧都有（重连通知、加载进度就没有），用 `readFrameSessionId()` /
 `readFrameSeq()` 读。
-新增网关帧要同时登记到 `frameNarrowing.ts` 的 `GATEWAY_KINDS` 和时间线 store 的路由表 `SERVER_EVENT_ROUTES`：
+新增网关帧要同时登记到 `frameNarrowing.ts` 的 `GATEWAY_KINDS` 和时间线 store 的路由表 `SERVER_EVENT_ROUTES`（如 `execution_tasks_changed`、`bots_changed` 均作为非时间线信号路由为 `none` 并由 `useProjectsState` 派发全局事件）：
 路由表里没有的 kind 一律按未知内容行追加进当前会话的时间线。
 
 此前它是 `{ kind?, type?, sessionId?, seq?, [key: string]: unknown }`，
@@ -183,10 +185,12 @@ MCP 服务器表单按 `useProviderMcpCapabilities()` 渲染。首屏与请求�
 
 ## PWA 与版本
 
+侧栏从 GitHub Releases 读取版本信息，只展示当前版或可更新版本的说明。安装方式不参与判断，更新由部署者在服务器上完成。
+
 - `public/manifest.json` + `public/sw.js`（当前由 `src/main.tsx` 与 `index.html` 注册）；HTML 始终走网络，hash 静态资源走 cache-first，API 与 WebSocket 永不经 SW；因此刷新可拿到新版本，已缓存资源可复用。设置 → 关于的版本提示用 `__APP_VERSION__`（vite define）与含 git describe 的 `__BUILD_INFO__` 判断长驻窗口是否过期。
-- iOS 状态栏：`apple-mobile-web-app-status-bar-style` 固定为 `default`。独立窗口中的 `.ios-pwa-status-strip` 是页面顶部一条 11px 高的固定色带，供 WebKit 取样以减轻系统模糊。色带取 `--background`，背景裁剪到空文本，不会遮住页面或拦截点击。页面初次加载、从缓存恢复或回到前台时，`src/shared/iosPwaStatusBar.ts` 让色带离开顶边一帧再回去，给 WebKit 重新取样的机会。顶部安全区仍由 `env(safe-area-inset-top)` 决定。取样和模糊由系统控制，需在已安装的 iOS PWA 上验证冷启动和后台恢复。
+- iOS 状态栏与独立视口：`apple-mobile-web-app-status-bar-style` 固定为 `default`。`index.html` 仅在非 iOS 独立窗口下启用 `interactive-widget=resizes-content`，避免 iOS PWA 在后台收起键盘或从 Spotlight 带键盘切入时把原生固定布局视口卡死在半屏（iOS PWA 键盘高度统一走 `visualViewport` 贴合）。独立窗口中的 `.ios-pwa-status-strip` 是页面顶部一条 11px 高的固定色带，供 WebKit 取样以减轻系统模糊；色带取 `--background`，背景裁剪到空文本，不会遮住页面或拦截点击。页面初次加载、从缓存恢复或回到前台时，`src/shared/iosPwaStatusBar.ts` 让色带离开顶边一帧再回去（若检测到 iPhone 竖屏无聚焦输入却残留半屏布局高度则同步轻触 viewport meta 触发重排），给 WebKit 重新取样与恢复视口的机会。顶部安全区仍由 `env(safe-area-inset-top)` 决定。取样和模糊由系统控制，需在已安装的 iOS PWA 上验证冷启动和后台恢复。
 - 冷启动会话恢复：`src/shared/sessionProtection*` / `useSessionProtection`——仅 standalone 模式记忆并预验证回跳；恢复 effect 必须声明在记录 effect 之前（顺序敏感）。
-- Web Push 复用 SW：`src/modules/settings/hooks/useWebPush.ts`，服务端 VAPID 在 `server/modules/notifications/`。
+- Web Push 复用 SW：`src/modules/settings/hooks/useWebPush.ts`，服务端 VAPID 在 `server/modules/notifications/`。`public/sw.js` 收到新 `push` 时会关闭同 `tag` 或同 `sessionId` 的旧 `permission.required` 通知。
 
 ## 扩展检查单
 
@@ -227,10 +231,17 @@ HTML、PDF 导出通过 assets API 顺序读取引用的资源并内嵌 data URL
 - API 与类型集中放在 `src/shared/api.ts`（`api.executions.*`）和 `src/shared/types.ts`（全部使用 `type`）；`execution_tasks_changed` 轻量信号已纳入 `shared/protocol/{chatEvents,frames,frameNarrowing}.ts`，在 `SessionTimelineStore` 与 `useProjectsState` 中作为非时间线信号转发为 `executionTasksChanged` 窗口事件。
 - `ExecutionTaskStrip` 挂载在总控会话输入框上方，显示活跃、近期失败或中断、工作树未清理的 Worker，终态按总控、任务和更新时间在本机收起（含 `waiting_approval` 高亮、点击跳转、停止按钮）以及崩溃重启后滞留的 `needs_review` 回调（`重投 / 忽略`）。
 - 侧栏 `buildProjectSessionTree` 除同引擎 `forkedFromSessionId` 外，还按 `orchestrationParentSessionId` 将跨引擎 worker 折叠挂在总控会话下。
-- `useExecutionEnabled` 在设置保存后刷新工作区标签页。开启时 `ExecutionsPanel` 按项目展示任务和审批；面板没有手动派发表单，派发由总控模型或外部编排器经 MCP / REST 完成，面板只在已结束、已确认停止且工作树还在的任务卡上提供续跑输入（能力接口只由设置页的引擎徽章使用）。关闭后隐藏项目编排页。侧边栏的 `ExecutionHub` 共用一份全项目任务列表来计算待审批角标和筛选任务，复用 `ExecutionTaskPanel` 处理已有任务，始终不提供派发和续跑。设置仅保留总开关、初始化脚本开关、全局并发和单轮超时。任务卡提供「移除记录」，面板提供批量「清除已结束记录」，可否移除由服务端判定（见 [providers.md](./providers.md)「本机执行 MCP」）。
+- `useExecutionEnabled` 在设置保存后刷新工作区标签页。开启时 `ExecutionsPanel` 按项目展示任务和审批；面板没有手动派发表单，派发由总控模型或外部编排器经 MCP / REST 完成，面板只在已结束、已确认停止且工作树还在的任务卡上提供续跑输入（能力接口只由设置页的引擎徽章使用）。关闭后隐藏项目编排页。跨项目入口已收口至侧边栏的 `SidebarTasksHubDialog` + `useSidebarTasksHub`（挂载于 `Sidebar`，触发器位于 `SidebarHeader` 右上角、`SidebarCollapsed` 图标栏及 `CommandPalette` 的 `OPEN_TASKS_HUB_EVENT`，侧栏底部仅保留设置），将全项目定时任务总览管理（`ScheduledJobsPanel` 的 `allProjects` + `allowCreate={false}` 模式，按项目筛选、展示工作区标签、支持编辑与运行历史跨项目跳会话）与跨项目编排任务（复用 `executions` 导出的 `ExecutionTaskPanel` + `useExecutionTasks`）合并在同一弹窗双标签内；有待审批编排任务时在入口与编排标签显示橙色角标且打开时自动切至编排标签，否则默认进入定时任务标签。跨模块工作区路径显示折算逻辑统一在 `src/shared/utils.ts` 的 `formatWorkspaceProjectLabel`。设置仅保留总开关、初始化脚本开关、全局并发和单轮超时。任务卡提供「移除记录」，面板提供批量「清除已结束记录」，可否移除由服务端判定（见 [providers.md](./providers.md)「本机执行 MCP」）；终态未确认停机改为状态文字琥珀色标识，不再显示「已确认停机 / 未确认停机」文案。
 
 任务摘要中的提交数与未提交文件数允许为 `null`，表示 Git 状态未知，界面不能显示为零。
 
+## 多实例 Bot 前端体验（`src/modules/bots/`）
+
+- **集中契约与 API**：全部 Bot 类型与常量位于 `src/shared/types.ts`（`BotSummary`、`BotWorkingState`、`BotMemoryInspectRecord`、`BotContextBadge`、`BotConsolidationSettingsView`、`BotEmbeddingSettingsView` 等）和 `src/shared/constants.ts`（`BOT_WORKING_STATE_MAX_BYTES`、`BOT_SOUL_PROMPT_MAX_CHARS`、`BOT_COORDINATOR_PROVIDERS`、`BOTS_CHANGED_EVENT`、`EFFORT_MODE_TITLES`），API 客户端集中于 `src/shared/api.ts`（`api.bots.*` 含 `/api/bots/settings/{embedding*,consolidation}` 与 `api.scheduledJobs` 的 `botId` 参数）；三语命名空间 `bots` 在 `src/modules/i18n/config.ts` 与 `locales/{en,zh-CN,zh-TW}/bots.json` 同步登记，设置页「Bot 记忆」（`BotMemorySettingsTab` + `BotConsolidationSettingsSection`）文案登记在三语 `settings.json` 的 `botMemory` / `botConsolidation`。
+- **左侧独立导航列表（`SidebarBotsList`）与列表缓存（`useBotsList`）**：`SidebarModeTabs` 扩展 `SidebarSearchMode` 新增一等模式 `bots`（`[ 项目 | Bots | 对话 | 运行中 | 归档 ]`，右侧工作区顶栏 5 个 Tab 保持不变）。跨模块共享 Hook `useBotsList`（`src/shared/hooks/useBotsList.ts`）按 `projectPath + includeArchived` 维护模块级 stale-while-revalidate 内存缓存，命中缓存时首帧直接渲染并在后台静默刷新，后台刷新失败保留旧列表不覆盖界面，手动重试与自动拉取共用统一请求路径并按 `requestKey` 绑定 loading 状态，监听 `BOTS_CHANGED_EVENT` 同步更新，并在 `AUTH_ACCOUNT_CHANGED_EVENT` / `AUTH_SESSION_EXPIRED_EVENT` / `AUTH_TOKEN_REFRESHED_EVENT` / `storage(auth-token)` 触发且账号域变化时清空缓存并递增代次丢弃旧账号在途回包。`useSidebarController` 常驻持有 Bots 列表数据与视图状态（`includeArchived`、`expandedBotIds`，仅在 `searchMode === 'bots'` 时激活拉取，顶部刷新按钮联动 `reloadBots`），切换侧栏 Tab 不再重复转圈或丢失展开状态；`SidebarBotsList` 接收可选 `botsState`（独立渲染时回退内置 `useBotsList`），鉴于后端强制 1 工作区 ↔ 1 Bot，列表直接平铺展示 Bot 卡片并在卡片底部标签行显示所属工作区名（不再按项目分组或提供项目下拉筛选）。普通「项目」列表中的 Bot 会话行亦展示轻量 Bot 图标徽章。
+- **聊天融合与右侧停靠工作台（`BotSessionBar` + `BotMemoryPanel`）**：`useProjectsState` 在深链与实时 `session_upserted` 合并中保留 `botId`；`ChatInterface` 在 Bot 会话顶部挂载 `BotSessionBar`（身份徽章、权限上限、归档只读提示与一键恢复/删除、配置弹窗与工作台切换），右侧并排停靠 `BotMemoryPanel`（窄屏自动切为遮罩抽屉），提供 L1 工作台编辑（`TextEncoder` 精确计算 2048 Bytes 进度条）与 L2/L3 记忆账本检索/层级与分类筛选/含已失效审计/来源会话跳转/标失效与原子重建索引；`useChatMessages` 与 `MessageComponent` 消费后端剥离的 `NormalizedMessage.botContextBadge`（区分 `interactive`、`wakeup` 与 `recall` 模式）。
+- **安全护栏**：`BotFormModal` 默认审批档 `acceptEdits`，开启 `bypassPermissions` 需显式勾选确认（说明 Worker 权限传导风险），已移除人设 textarea 与 slug UI，改为 `AGENTS.md` 摘要只读展示与打开编辑器入口；`BotDeleteConfirmDialog` 负责已归档 Bot 的永久删除确认（准确区分默认保留 `.bot/` 与勾选永久删除 `.bot/` 记忆目录，且在 `.bot/` 清理失败时保留弹窗展示告警）；`ProjectDeleteBotsWarning` 在 `SidebarModals` 的项目删除确认框中列出将被移除的 Bot 配置与定时任务（并说明工作区磁盘文件保留）。
+
 ## 定制构建版本检测与本地升级提示
 
-`useVersionCheck` 继续跟踪 `GITHUB_REPO_OWNER/GITHUB_REPO_NAME`（`iazrael/cloudcli`）最新发布标签并与 `APP_VERSION` 比较，同时读取 `/health` 的 `customBuild` 标记。当 `customBuild` 为真时，关于页与版本升级弹窗展示「个人定制版」标识及本地隔离升级脚本命令，不渲染会触发全局 `@cloudcli-ai/cloudcli` 覆盖安装的「立即更新」按钮。
+`useVersionCheck` 继续跟踪 `GITHUB_REPO_OWNER/GITHUB_REPO_NAME`（`iazrael/cloudcli`）最新发布标签并与 `APP_VERSION` 比较，同时读取 `/health` 的 `customBuild` 标记。上游已将网页新版本弹窗收口为只读发布说明（不再提供网页安装按钮，后端 `POST /api/system/update` 统一返回 HTTP 410）；当 `customBuild` 为真时，关于页与版本弹窗额外展示「个人定制版」标识及本地隔离升级脚本命令指引。

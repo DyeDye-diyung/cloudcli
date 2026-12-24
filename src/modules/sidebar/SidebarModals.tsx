@@ -5,8 +5,9 @@ import type { TFunction } from 'i18next';
 
 import { Button } from '@/shared/ui';
 import { VersionUpgradeModal } from '@/modules/version-upgrade';
-import type { InstallMode, PendingSidebarDeletion, Project, ReleaseInfo } from '@/shared/types';
+import type { PendingSidebarDeletion, Project, ReleaseInfo } from '@/shared/types';
 import { normalizeProjectForSettings } from '@/modules/sidebar/utils/sidebarProjectFormatting';
+import { ProjectDeleteBotsWarning } from '@/modules/bots';
 import { ProjectCreationWizard } from '@/modules/project-creation-wizard';
 
 type SidebarModalsProps = {
@@ -31,7 +32,6 @@ type SidebarModalsProps = {
   releaseInfo: ReleaseInfo | null;
   currentVersion: string;
   latestVersion: string | null;
-  installMode: InstallMode;
   customBuild?: boolean;
   updateAvailable: boolean;
   t: TFunction;
@@ -60,7 +60,6 @@ export default function SidebarModals({
   releaseInfo,
   currentVersion,
   latestVersion,
-  installMode,
   customBuild,
   updateAvailable,
   t,
@@ -125,6 +124,10 @@ export default function SidebarModals({
                         {t('deleteConfirmation.archivedProjectNotice', 'This project is archived. Deleting permanently removes the project and all of its sessions, including chat history. This cannot be undone.')}
                       </p>
                     )}
+                    <ProjectDeleteBotsWarning
+                      projectPath={pendingDeletion.project.fullPath}
+                      isArchived={pendingDeletion.isArchived}
+                    />
                   </div>
                 </div>
               </div>
@@ -260,7 +263,6 @@ export default function SidebarModals({
         releaseInfo={releaseInfo}
         currentVersion={currentVersion}
         latestVersion={latestVersion}
-        installMode={installMode}
         customBuild={customBuild}
         updateAvailable={updateAvailable}
       />

@@ -78,6 +78,7 @@
     "cancel": "Cancel",
     "clearSearch": "Clear search",
     "openCommandPalette": "Open command palette",
+    "openTasksHub": "Tasks hub",
     "attentionRequiredIndicator": "Session needs attention",
     "backgroundWorkIndicator": "Background work running",
     "processingSessionIndicator": "Processing session"
@@ -155,8 +156,10 @@
   },
   "search": {
     "modeProjects": "Projects",
+    "modeBots": "Bots",
     "modeConversations": "Conversations",
     "modeMore": "More",
+    "botsPlaceholder": "Search bots...",
     "conversationsPlaceholder": "Search in conversations...",
     "searching": "Searching...",
     "sessionTitles": "Session",
@@ -232,5 +235,10 @@
     "restoreAction": "Restore",
     "restore": "Restore session",
     "deletePermanently": "Delete permanently"
+  },
+  "tasksHub": {
+    "title": "Tasks hub",
+    "scheduledTab": "Scheduled tasks",
+    "executionsTab": "Orchestration"
   }
 }

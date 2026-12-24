@@ -14,6 +14,7 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 
+import { stripBotContextEnvelope, stripBotContextEnvelopeText } from '@/shared/bot-context-envelope.js';
 import { parseFilesInputTag, parseImagesInputTag } from '@/shared/image-attachments.js';
 import { hasConnection, sessionTurnFailuresDb } from '@/modules/database/index.js';
 import type { IProviderSessions } from '@/shared/interfaces.js';
@@ -377,6 +378,15 @@ export function normalizeAntigravityToolArgs(args: unknown): AnyRecord {
   return cleaned;
 }
 
+// Antigravity's transcript writer prepends `Created At: ...\nCompleted At: ...\n`
+// to every tool result row; live ACP frames do not include this banner. Strip it
+// from paired tool results so JSON/MCP payloads match live output identically.
+const ANTIGRAVITY_TOOL_RESULT_TIMESTAMP_HEADER = /^Created At:\s*[^\r\n]+\r?\nCompleted At:\s*[^\r\n]+(?:\r?\n)+/;
+
+function stripAntigravityToolResultHeader(text: string): string {
+  return text.replace(ANTIGRAVITY_TOOL_RESULT_TIMESTAMP_HEADER, '').trim();
+}
+
 /**
  * Cleans Antigravity engine internal wrapper blocks and system notifications.
  */
@@ -390,7 +400,8 @@ export function cleanAntigravityMessageContent(
   const hasSystemTag = /<SYSTEM_MESSAGE>/i.test(text);
 
   if (!hasDisclaimer && !hasSystemTag) {
-    return text.trim();
+    const trimmed = text.trim();
+    return mode === 'tool_result' ? stripAntigravityToolResultHeader(trimmed) : trimmed;
   }
 
   // 1. User messages: pure system notifications or wakeups must be completely stripped.
@@ -429,7 +440,8 @@ export function cleanAntigravityMessageContent(
     return '';
   }
 
-  return cleaned.trim();
+  const finalCleaned = cleaned.trim();
+  return mode === 'tool_result' ? stripAntigravityToolResultHeader(finalCleaned) : finalCleaned;
 }
 
 /**
@@ -901,7 +913,12 @@ export class AntigravitySessionsProvider implements IProviderSessions {
 
             cleanText = stripSystemMessageBlocks(cleanText).trim();
 
-            const parsedImages = parseImagesInputTag(cleanText);
+            const envelope = stripBotContextEnvelope(cleanText);
+            // A compact transcript can end inside the instructions before any user text.
+            const prompt = envelope?.strippedText ?? (contentCompleteness === 'truncated'
+              ? stripBotContextEnvelopeText(cleanText)
+              : cleanText);
+            const parsedImages = parseImagesInputTag(prompt);
             const parsedFiles = parseFilesInputTag(parsedImages.text);
 
             if (parsedFiles.text.trim() || parsedImages.attachments.length > 0) {
@@ -913,6 +930,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
                 kind: 'text',
                 role: 'user',
                 content: parsedFiles.text,
+                botContextBadge: envelope?.badge,
                 images: parsedImages.attachments.length > 0 ? parsedImages.attachments : undefined,
                 files: parsedFiles.attachments.length > 0 ? parsedFiles.attachments : undefined,
                 sequence: stepIndex,
@@ -1309,6 +1327,14 @@ export class AntigravitySessionsProvider implements IProviderSessions {
         const res = db.prepare('DELETE FROM conversation_summaries WHERE conversation_id = ?').run(nativeSessionId);
         if (res.changes > 0) {
           removed = true;
+        }
+        const auxiliaryTables = db
+          .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('conversations_fts', 'conversation_parents')",
+          )
+          .all() as Array<{ name: string }>;
+        for (const { name } of auxiliaryTables) {
+          db.prepare(`DELETE FROM ${name} WHERE conversation_id = ?`).run(nativeSessionId);
         }
       } catch (err) {
         console.warn('[AntigravitySessions] Failed to delete Antigravity summary row:', err);

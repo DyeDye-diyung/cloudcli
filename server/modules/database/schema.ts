@@ -190,6 +190,8 @@ CREATE TABLE IF NOT EXISTS scheduled_job_runs (
     status TEXT NOT NULL,
     error TEXT,
     started_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    -- NULL while claimed/preparing; stamped atomically when the provider engine takes over.
+    launched_at DATETIME,
     finished_at DATETIME,
     FOREIGN KEY (job_id) REFERENCES scheduled_jobs(id) ON DELETE CASCADE
 );
@@ -555,6 +557,39 @@ CREATE INDEX IF NOT EXISTS idx_execution_tasks_project_created ON execution_task
 CREATE INDEX IF NOT EXISTS idx_execution_runs_task_attempt ON execution_runs(task_id, attempt_no);
 CREATE INDEX IF NOT EXISTS idx_execution_callbacks_status_lease ON execution_callbacks(status, lease_expires_at_ms);
 CREATE INDEX IF NOT EXISTS idx_execution_callbacks_coord_status ON execution_callbacks(coordinator_session_id, status);
+`;
+
+/**
+ * Exclusive workspace-scoped Bot control-plane definitions (`1 workspace ↔ 0..1 Bot`).
+ *
+ * Scoped to `project_path` (like `sessions`) rather than `user_id` so credential resets
+ * never cascade-delete project Bots. `permission_mode` defaults to `'acceptEdits'` so Bots
+ * auto-accept file edits out of the box while keeping command approvals active unless elevated.
+ * `soul_prompt` and `working_state_json` mirror the workspace's `AGENTS.md` and `.bot/STATE.md`.
+ */
+export const BOTS_TABLE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS bots (
+    bot_id TEXT PRIMARY KEY NOT NULL,
+    project_path TEXT NOT NULL UNIQUE,
+    slug TEXT NOT NULL,
+    name TEXT NOT NULL,
+    avatar TEXT,
+    -- active | archived
+    status TEXT NOT NULL DEFAULT 'active',
+    default_provider TEXT NOT NULL DEFAULT 'zcode',
+    default_model TEXT,
+    default_effort TEXT,
+    -- Defaults to auto-accepting file edits ('acceptEdits'); unattended elevated permission modes must be
+    -- explicitly granted per Bot and validated against ProviderCapabilities.permissionModes.
+    permission_mode TEXT NOT NULL DEFAULT 'acceptEdits',
+    -- Mirror of workspace AGENTS.md persona block (max 8192 characters)
+    soul_prompt TEXT NOT NULL DEFAULT '',
+    -- Mirror of workspace .bot/STATE.md short-term workbench JSON (strictly capped at 2048 UTF-8 bytes)
+    working_state_json TEXT NOT NULL DEFAULT '{"activeGoals":[],"blockers":[],"nextWakeupNote":""}',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (project_path) REFERENCES projects(project_path) ON DELETE CASCADE ON UPDATE CASCADE
+);
 `;
 
 export const INIT_SCHEMA_SQL = `
