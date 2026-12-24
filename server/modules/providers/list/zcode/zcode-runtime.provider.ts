@@ -143,9 +143,9 @@ export const buildZCodeSessionMcpPayload = (
         args: server.args ?? [],
         // The session id resolves the bridge call to this session's
         // coordinator identity (workers are rejected server-side).
-        ...(server.name === EXECUTION_MCP_SERVER_NAME && appSessionId
+        ...(server.name === EXECUTION_MCP_SERVER_NAME && appSessionId && process.env.CLOUDCLI_DISABLE_MANAGED_MCP !== '1'
           ? { env: [...envEntries.filter((entry) => entry.name !== EXECUTION_SESSION_ENV), { name: EXECUTION_SESSION_ENV, value: appSessionId }] }
-          : { env: envEntries }),
+          : { env: envEntries.filter((entry) => process.env.CLOUDCLI_DISABLE_MANAGED_MCP !== '1' || entry.name !== EXECUTION_SESSION_ENV) }),
       });
     } else if (server.transport === 'http' && server.url) {
       merged.push({
@@ -197,7 +197,7 @@ export const buildZCodeSessionMcpPayload = (
   // A same-name extra entry replaces the configured bridge entry wholesale
   // and would drop the session identity injected above; re-stamp it so the
   // bridge keeps resolving to this session's coordinator identity.
-  if (appSessionId) {
+  if (appSessionId && process.env.CLOUDCLI_DISABLE_MANAGED_MCP !== '1') {
     const bridgeEntry = merged.find((item) => item.name === EXECUTION_MCP_SERVER_NAME);
     if (bridgeEntry && Array.isArray(bridgeEntry.env)) {
       bridgeEntry.env = [

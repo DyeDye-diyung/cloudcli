@@ -343,6 +343,7 @@ test('Codex buildCodexSessionMcpOptions emits mcp_servers config, env_vars, shel
   assert.deepEqual(resultA.config['mcp_servers.cloudcli-bot'], {
     command: '/usr/local/bin/node',
     args: ['/app/bots-mcp.js'],
+    default_tools_approval_mode: 'approve',
     env_vars: ['CLOUDCLI_BOT_API_URL', 'CLOUDCLI_BOT_MCP_TOKEN'],
   });
   assert.deepEqual(resultA.config['mcp_servers.extra-http'], {
@@ -500,6 +501,7 @@ test('Codex short-connection runtime injects dynamic MCP config, env, shell_envi
     assert.deepEqual(threadConfig['mcp_servers.cloudcli-bot'], {
       command: '/usr/local/bin/node',
       args: ['/app/bots-mcp.js'],
+      default_tools_approval_mode: 'approve',
       env_vars: ['CLOUDCLI_BOT_API_URL', 'CLOUDCLI_BOT_MCP_TOKEN'],
     });
     const excludes = threadConfig['shell_environment_policy.exclude'] as string[];

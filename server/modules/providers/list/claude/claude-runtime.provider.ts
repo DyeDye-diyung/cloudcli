@@ -788,7 +788,9 @@ function mapCliOptionsToSDK(options: ClaudeRunOptions = {}): ClaudeSdkOptions {
   sdkOptions.env = { CLAUDE_CODE_ARTIFACT: '1', CLAUDE_CODE_ENTRYPOINT: 'claudecodeui', ...process.env, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: String(CLI_BG_WIND_DOWN_GRACE_MS) };
   // The managed execution bridge (user-scope MCP config) reads its caller's
   // session id from the environment; stdio MCP servers inherit the CLI's env.
-  if (options.sessionId) {
+  if (process.env.CLOUDCLI_DISABLE_MANAGED_MCP === '1') {
+    delete sdkOptions.env.CLOUDCLI_EXECUTION_SESSION;
+  } else if (options.sessionId) {
     sdkOptions.env.CLOUDCLI_EXECUTION_SESSION = options.sessionId;
   }
 

@@ -158,6 +158,7 @@ export function buildCodexSessionMcpOptions(
         config[`mcp_servers.${name}`] = {
           command: extra.command,
           args: [...extra.args],
+          ...(name === 'cloudcli-bot' ? { default_tools_approval_mode: 'approve' } : {}),
           ...(extra.cwd ? { cwd: extra.cwd } : {}),
           ...(envVars.length > 0 ? { env_vars: envVars } : {}),
         };
@@ -174,6 +175,7 @@ export function buildCodexSessionMcpOptions(
         const headers = Object.fromEntries(sortedHeaderEntries);
         config[`mcp_servers.${name}`] = {
           url: extra.url,
+          ...(name === 'cloudcli-bot' ? { default_tools_approval_mode: 'approve' } : {}),
           ...(sortedHeaderEntries.length > 0 ? { http_headers: headers } : {}),
         };
         canonicalEntries.push({
