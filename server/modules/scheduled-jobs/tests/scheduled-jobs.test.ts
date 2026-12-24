@@ -900,6 +900,8 @@ test('unattended scheduled runs auto-deny unanswered approval requests after tim
   await withIsolatedDatabase(async (userId) => {
     const previousTimeout = process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS;
     process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS = '80';
+    // Keep Node 22.23+ test worker event loop alive while awaiting the `.unref()` approval deadline timer.
+    const keepAlive = setTimeout(() => {}, 10_000);
 
     try {
       const job = createReuseJob(userId, {
@@ -966,6 +968,7 @@ test('unattended scheduled runs auto-deny unanswered approval requests after tim
       assert.ok(elapsedMs < 1_000, `expected unattended timeout to settle quickly, took ${elapsedMs}ms`);
       assert.equal(scheduledJobsService.listRuns(userId, job.id)[0]?.status, 'succeeded');
     } finally {
+      clearTimeout(keepAlive);
       if (previousTimeout === undefined) {
         delete process.env.CLOUDCLI_SCHEDULED_APPROVAL_TIMEOUT_MS;
       } else {

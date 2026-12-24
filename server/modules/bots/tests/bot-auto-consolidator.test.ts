@@ -68,6 +68,8 @@ async function withIsolatedConsolidatorEnv(
   const createdProject = projectsDb.createProjectPath(projectPath, 'Consolidator Workspace');
   assert.ok(createdProject.project);
 
+  // Keep Node 22.23+ test worker event loop alive while tests await production `.unref()` timers.
+  const keepAlive = setTimeout(() => {}, 30_000);
   try {
     await runTest({
       tempDir,
@@ -75,6 +77,7 @@ async function withIsolatedConsolidatorEnv(
       userId: Number(user.id),
     });
   } finally {
+    clearTimeout(keepAlive);
     closeConnection();
     if (previousDatabasePath === undefined) {
       delete process.env.DATABASE_PATH;

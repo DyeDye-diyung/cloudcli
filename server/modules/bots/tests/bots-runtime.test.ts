@@ -131,6 +131,8 @@ async function withIsolatedRuntimeEnv(
     const createdProject = projectsDb.createProjectPath(projectPath, 'Bot Runtime Workspace');
     assert.ok(createdProject.project);
 
+    // Keep Node 22.23+ test worker event loop alive while tests await production `.unref()` timers.
+    const keepAlive = setTimeout(() => {}, 30_000);
     try {
         await runTest({
             tempDir,
@@ -139,6 +141,7 @@ async function withIsolatedRuntimeEnv(
             userId: Number(user.id),
         });
     } finally {
+        clearTimeout(keepAlive);
         setBotDeactivationHook(null);
         setProjectDeleteLifecycleHook(null);
         setSessionInvalidationHook(null);
